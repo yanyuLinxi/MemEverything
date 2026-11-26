@@ -100,30 +100,41 @@ flowchart TD
 * **公众号文章**：识别 `原创`/`发表于`/`阅读`/`在看`/`赞`/日期行等特征，提取文章标题、公众号来源名、正文摘录与阅读时长，写入 `readings(source='wechat_article')` 与 `activities(category='news_reading')`。
 * **微信小程序**：提取小程序标题、页面核心可见文字与停留时长，写入 `readings(source='wechat_miniprogram')` 与 `activities(category='miniprogram')`，方便回查票务、行程、订单、比价等信息。
 
-### 4.5 动态模糊与同音字容错检索（新增核心增强）
-* 引入 `pypinyin` 拼音索引 + 姓名后缀匹配 + 字符编辑相似度三层动态模糊匹配：
-  * **人名同音/错字容错**：在 `get_chat_history`、`list_chats`、`find_files`、`search_memory`、`list_memories` 中，输入同音字或错别字（如查「**龚**宇航」命中「**公**宇航京东风控」、查「张**涵**」命中「张**晗**」）均可自动命中。
-  * **消息正文同音回退**：当 `search_memory` 精确中文子串返回 0 条时，自动触发拼音同音回退检索（如搜「**锐**哥」命中「**睿**哥」），兼容口误与 OCR 同音偏差。
+### 4.5 严格「精确优先 → 深入模糊」匹配与实体消歧（纯 SQLite，对齐 Obelisk）
+* **三级严格递增匹配管道（绝不污染精确结果）**：
+  1. **Tier 1 精确匹配（`exact`）**：精确名称、别名或子串匹配，命中即短路返回；
+  2. **Tier 2 标准拼音同音（`pinyin`）**：仅当 Tier 1 返回 0 条时触发（如「**龚**宇航」命中「**公**宇航京东风控」）；
+  3. **Tier 3 模糊音与相似度（`fuzzy_pinyin`）**：仅当 Tier 1/2 均无命中时触发，对声母平翘舌（`zh↔z`、`ch↔c`、`sh↔s`）、前后鼻音（`ang↔an`、`eng↔en`、`ing↔in`）及次级 `n↔l` 进行逐音节折叠（如「**周**雅**怡**」命中「**邹**雅**毅**」），并返回 `match_mode` 与 `match_score`。
+* **同名联系人消歧（Disambiguation）与永久别名**：
+  * `get_chat_history` 支持显式 `session_id` 精确锁定唯一会话；
+  * 当 `person` 同时命中 **≥ 2 个不同会话**（如微信「张伟」与飞书「张伟」）且未传 `session_id` 或 `allow_multiple=True` 时，返回 `status: "ambiguous"` 与 `candidates` 列表（含 `session_id`、平台、最近 2 条聊天预览），绝不将两个人的消息混排；
+  * 提供 `set_session_alias`（CLI：`mem alias`）为常用或同名会话绑定永久别名，后续直接走 Tier 1 精确唯一命中。
+* **多维联系人浏览（解决记不住名字）**：
+  * `list_chats` 支持 `sort_by`: `recent`（最近活跃）、`frequency`（消息频次）、`dwell`（前台停留时长）、`pinyin`（拼音 A→Z），每条附带 `last_message_snippet`、`aliases` 与 `dwell_seconds`。
+* **纯 SQLite 模糊主题召回（对齐 Obelisk，不引入本地向量库）**：
+  * 经核验 `tommy0103/obelisk` 同样坚持纯 SQLite（零向量库/Embedding 依赖），采用「Scope First + 多词扩展 + 摘要目录扫描」让上层 Agent 完成语义理解；
+  * `search_memory` 与 `list_readings` 支持多关键词 OR 列表 `queries`（按命中词数 + 时长 + 时间排序），`list_readings(compact=True)` 输出轻量阅读目录（标题/域名/URL/180 字摘要），用于快速召回「前几天看过关于精力提高的内容」这类意近词不同场景。
 
 ### 4.6 Obelisk 风格长期记忆层（Memory Layer）
 * 严格区分「原始证据层」与「沉淀记忆层」：外部 Agent 提炼出的高价值结论（如人物背景、项目共识、长期决策）可通过 `save_memory` 写入 `~/.memeverything/memories/<slug>.md`（带 YAML Frontmatter）并注册到 `memories` 表，保留 `evidence_refs` 溯源至原始会话/帧/网页，支持标签筛选与同音模糊召回。
 
 ---
 
-## 5. 统一对外能力面（13 个 MCP 工具 + CLI）
+## 5. 统一对外能力面（14 个 MCP 工具 + CLI）
 
 | MCP 工具 | 对应 CLI | 功能说明 |
 | :--- | :--- | :--- |
 | `sync_now` | `mem sync` | 手动触发 Screenpipe + 微信文件 + Chrome History/Downloads 增量同步 |
 | `overview` | `mem overview` | 跨平台活跃总览（消息、会话、未回复/未点开数、阅读数、长期记忆数、文件数、各源时长占比） |
-| `list_chats` | `mem chats` | 按平台、人名（含同音模糊）、时间、仅未回复、仅未点开筛选会话 |
-| `get_chat_history` | `mem history` | 按人（含同音模糊）+ 时间拉取去重双向对话与关联本地文件路径 |
-| `search_memory` | `mem search` | 跨消息、阅读、文件、长期记忆的中文子串 + 拼音同音模糊检索 |
+| `list_chats` | `mem chats` | 支持 `sort_by`（`recent`/`frequency`/`dwell`/`pinyin`）、人名精确优先模糊匹配、未回复/未点开筛选，附最近消息预览 |
+| `get_chat_history` | `mem history` | 支持 `person`（三级匹配 + 同名消歧返回 `ambiguous` 候选）或精确 `session_id` 拉取去重双向对话与本地文件路径 |
+| `set_session_alias` | `mem alias` | 为指定 `session_id` 绑定永久别名/备注，彻底解决同名与外号定位 |
+| `search_memory` | `mem search` | 跨消息、阅读、文件、长期记忆的精确优先搜索，支持多词 OR（`queries`）与拼音/模糊音回退 |
 | `find_files` | `mem files` | 检索微信本地文件与 Chrome 下载文件的绝对路径、发送人或来源 URL |
 | `get_period_bundle` | `mem bundle` | 面向外部总结 Agent 的批量数据包（分组对话 + 文件 + 未回复 + 未点开预警 + 阅读 + 增量游标 `next_message_id`） |
 | `get_time_stats` | `mem stats` | 跨平台前台停留时长与占比统计（`app`/`source`/`subject`/`category`/`hour`） |
 | `get_browser_stats` | `mem browser-stats` | Chrome 专项浏览时长与占比分析（`domain`/`category`/`page`/`hour` + Top 页面） |
-| `list_readings` | `mem readings` | 检索飞书云文档、Chrome 网页、微信公众号文章与小程序页面记录 |
+| `list_readings` | `mem readings` | 检索飞书云文档、Chrome 网页、微信公众号文章与小程序；支持 `queries` 多词 OR 排序与 `compact=True` 轻量目录 |
 | `save_memory` | `mem memory save` | 写入 Markdown 长期记忆并关联原始证据引用 |
 | `list_memories` | `mem memory list` | 按标签或关键词（含同音模糊）检索长期记忆 |
 | `delete_memory` | `mem memory delete` | 按 ID 删除指定长期记忆及对应 Markdown 文件 |
@@ -138,4 +149,5 @@ flowchart TD
 | `tests/test_feishu_parser.py` | 飞书三栏无障碍聊天解析、侧边栏预警、飞书云文档阅读视图 |
 | `tests/test_storage_and_mcp.py` | OCR 1 字抖动去重、中文子串检索、文件关联、`get_period_bundle` 增量游标、时长统计 |
 | `tests/test_chrome_and_appex.py` | Chrome 只读快照同步、零宽字符/未读前缀清理、域名与分类占比计算、下载 URL 溯源、Chrome 顶部标签栏过滤、WeChatAppEx 公众号文章与小程序识别、Memory Layer 读写/同音召回/删除 |
-| `tests/test_e2e.py` | 全链路端到端对抗测试：同音字查人（`龚宇航→公宇航`、`张涵→张晗`）、同音字搜正文（`锐哥→睿哥`）、微信并排「冷兔」窗口零泄漏隔离、满行回复消除未回复状态、文件截断匹配与未下载标注、跨四平台同步与真实 `memeverything-mcp` stdio 子进程 13 工具 JSON-RPC 往返验证 |
+| `tests/test_retrieval_disambiguation.py` | 严格精确优先短路、模糊音平翘舌匹配（`周雅怡→邹雅毅`）、同名联系人消歧（微信/飞书双「张伟」返回 `ambiguous` + `session_id`/别名精确拉取）、多维联系人排序（`frequency`/`dwell`/`pinyin`）、纯 SQLite 多词 OR 主题召回（「精力提高」）+ `compact` 阅读目录 + MCP stdio 实测 |
+| `tests/test_e2e.py` | 全链路端到端对抗测试：同音字查人（`龚宇航→公宇航`、`张涵→张晗`）、同音字搜正文（`锐哥→睿哥`）、微信并排「冷兔」窗口零泄漏隔离、满行回复消除未回复状态、文件截断匹配与未下载标注、跨四平台同步与真实 `memeverything-mcp` stdio 子进程 JSON-RPC 往返验证 |

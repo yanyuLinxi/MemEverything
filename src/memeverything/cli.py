@@ -66,9 +66,10 @@ def overview(start_time: str, end_time: str | None, source: tuple[str, ...], do_
 @click.option("--source", default=None, help="Platform filter: wechat | feishu")
 @click.option("--start", "start_time", default=None)
 @click.option("--end", "end_time", default=None)
-@click.option("--query", default=None, help="Fuzzy match chat name")
+@click.option("--query", default=None, help="Exact-first then fuzzy-pinyin match chat name")
 @click.option("--only-unreplied", is_flag=True, help="Only chats where last sender is 'other'")
 @click.option("--only-unopened", is_flag=True, help="Only chats with unopened sidebar updates")
+@click.option("--sort-by", default="recent", type=click.Choice(["recent", "frequency", "dwell", "pinyin"]), show_default=True)
 @click.option("--limit", default=30, show_default=True)
 @click.option("--sync/--no-sync", "do_sync", default=False)
 def chats(
@@ -78,10 +79,11 @@ def chats(
     query: str | None,
     only_unreplied: bool,
     only_unopened: bool,
+    sort_by: str,
     limit: int,
     do_sync: bool,
 ) -> None:
-    """List structured WeChat/Feishu sessions."""
+    """List structured WeChat/Feishu sessions with sorting and recent snippets."""
     cfg = load_config()
     with MemoryDB(cfg.db_path) as db:
         _maybe_sync(cfg, db, do_sync)
@@ -92,45 +94,65 @@ def chats(
             query=query,
             only_unreplied=only_unreplied,
             only_unopened=only_unopened,
+            sort_by=sort_by,
             limit=limit,
         )
     _emit(res)
 
 
 @cli.command()
-@click.argument("person")
+@click.argument("person", required=False, default=None)
+@click.option("--session-id", type=int, default=None, help="Exact session ID (for disambiguating same-name contacts)")
 @click.option("--source", default=None, help="Platform filter: wechat | feishu")
 @click.option("--start", "start_time", default=None)
 @click.option("--end", "end_time", default=None)
 @click.option("--sender", "sender_role", default=None, type=click.Choice(["me", "other"]))
+@click.option("--allow-multiple", is_flag=True, help="Return merged messages even if multiple sessions match")
 @click.option("--limit", default=100, show_default=True)
 @click.option("--sync/--no-sync", "do_sync", default=False)
 def history(
-    person: str,
+    person: str | None,
+    session_id: int | None,
     source: str | None,
     start_time: str | None,
     end_time: str | None,
     sender_role: str | None,
+    allow_multiple: bool,
     limit: int,
     do_sync: bool,
 ) -> None:
-    """Get structured chat history for a person or group."""
+    """Get structured chat history for a person, group, or exact session ID."""
     cfg = load_config()
     with MemoryDB(cfg.db_path) as db:
         _maybe_sync(cfg, db, do_sync)
         res = db.get_chat_history(
             person=person,
+            session_id=session_id,
             source=source,
             start_time=start_time,
             end_time=end_time,
             sender_role=sender_role,
+            allow_multiple=allow_multiple,
             limit=limit,
         )
     _emit(res)
 
 
 @cli.command()
-@click.argument("query")
+@click.argument("session_id", type=int)
+@click.argument("aliases", nargs=-1, required=True)
+@click.option("--replace", is_flag=True, help="Replace existing aliases instead of appending")
+def alias(session_id: int, aliases: tuple[str, ...], replace: bool) -> None:
+    """Bind permanent aliases/nicknames to a session ID for fast disambiguation."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        res = db.set_session_alias(session_id=session_id, aliases=list(aliases), replace=replace)
+    _emit(res or {"error": f"session {session_id} not found"})
+
+
+@cli.command()
+@click.argument("query", required=False, default=None)
+@click.option("--or", "queries", multiple=True, help="Additional OR keywords (repeatable) for topic recall")
 @click.option("--source", default=None)
 @click.option("--person", default=None)
 @click.option("--kind", default="all", type=click.Choice(["all", "message", "reading", "artifact", "memory"]))
@@ -139,7 +161,8 @@ def history(
 @click.option("--limit", default=30, show_default=True)
 @click.option("--sync/--no-sync", "do_sync", default=False)
 def search(
-    query: str,
+    query: str | None,
+    queries: tuple[str, ...],
     source: str | None,
     person: str | None,
     kind: str,
@@ -148,12 +171,13 @@ def search(
     limit: int,
     do_sync: bool,
 ) -> None:
-    """Search across messages, readings, and files (supports Chinese substrings)."""
+    """Exact-first search across messages, readings, files, and memories (supports OR keywords & pinyin fallback)."""
     cfg = load_config()
     with MemoryDB(cfg.db_path) as db:
         _maybe_sync(cfg, db, do_sync)
         res = db.search_memory(
             query=query,
+            queries=list(queries) if queries else None,
             source=source,
             person=person,
             kind=kind,
@@ -246,12 +270,30 @@ def stats(start_time: str, end_time: str | None, source: str | None, group_by: s
 @click.option("--start", "start_time", default=None)
 @click.option("--end", "end_time", default=None)
 @click.option("--query", default=None)
+@click.option("--or", "queries", multiple=True, help="Additional OR keywords (repeatable) for topic recall")
+@click.option("--compact", is_flag=True, help="Return compact catalog (title/domain/url/180-char snippet)")
 @click.option("--limit", default=30, show_default=True)
-def readings(source: str | None, start_time: str | None, end_time: str | None, query: str | None, limit: int) -> None:
+def readings(
+    source: str | None,
+    start_time: str | None,
+    end_time: str | None,
+    query: str | None,
+    queries: tuple[str, ...],
+    compact: bool,
+    limit: int,
+) -> None:
     """List captured document / article readings."""
     cfg = load_config()
     with MemoryDB(cfg.db_path) as db:
-        res = db.list_readings(source=source, start_time=start_time, end_time=end_time, query=query, limit=limit)
+        res = db.list_readings(
+            source=source,
+            start_time=start_time,
+            end_time=end_time,
+            query=query,
+            queries=list(queries) if queries else None,
+            compact=compact,
+            limit=limit,
+        )
     _emit(res)
 
 

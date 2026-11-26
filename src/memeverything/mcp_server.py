@@ -62,10 +62,11 @@ def list_chats(
     query: str | None = None,
     only_unreplied: bool = False,
     only_unopened: bool = False,
+    sort_by: str = "recent",
     limit: int = 30,
     auto_sync: bool = True,
 ) -> str:
-    """List structured WeChat/Feishu chat sessions. Supports filtering by source ('wechat'/'feishu'), person query, time range, unreplied chats, and unopened sidebar updates."""
+    """List structured WeChat/Feishu chat sessions with recent snippets & aliases. Supports sort_by ('recent' | 'frequency' | 'dwell' | 'pinyin'), exact-first then fuzzy-pinyin query, unreplied, and unopened filters."""
     with _with_db(auto_sync=auto_sync) as db:
         return _dumps(
             db.list_chats(
@@ -75,6 +76,7 @@ def list_chats(
                 query=query,
                 only_unreplied=only_unreplied,
                 only_unopened=only_unopened,
+                sort_by=sort_by,
                 limit=limit,
             )
         )
@@ -82,31 +84,49 @@ def list_chats(
 
 @mcp.tool()
 def get_chat_history(
-    person: str,
+    person: str | None = None,
+    session_id: int | None = None,
     source: str | None = None,
     start_time: str | None = None,
     end_time: str | None = None,
     sender_role: str | None = None,
+    allow_multiple: bool = False,
     limit: int = 100,
     auto_sync: bool = True,
 ) -> str:
-    """Fetch deduplicated, speaker-attributed chat messages for a person or group within a time range, including linked local file paths."""
+    """Fetch deduplicated, speaker-attributed chat messages by person (strict exact-first -> pinyin -> fuzzy-pinyin like 周雅怡->邹雅毅) or exact session_id. Returns status='ambiguous' with disambiguation candidates when multiple same-name sessions match."""
     with _with_db(auto_sync=auto_sync) as db:
         return _dumps(
             db.get_chat_history(
                 person=person,
+                session_id=session_id,
                 source=source,
                 start_time=start_time,
                 end_time=end_time,
                 sender_role=sender_role,
+                allow_multiple=allow_multiple,
                 limit=limit,
             )
         )
 
 
 @mcp.tool()
+def set_session_alias(
+    session_id: int,
+    aliases: list[str],
+    replace: bool = False,
+) -> str:
+    """Bind permanent aliases/nicknames to a session_id so same-name or nicknamed contacts match uniquely on exact tier."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        res = db.set_session_alias(session_id=session_id, aliases=aliases, replace=replace)
+    return _dumps(res or {"error": f"session {session_id} not found"})
+
+
+@mcp.tool()
 def search_memory(
-    query: str,
+    query: str | None = None,
+    queries: list[str] | None = None,
     source: str | None = None,
     person: str | None = None,
     kind: str = "all",
@@ -115,11 +135,12 @@ def search_memory(
     limit: int = 30,
     auto_sync: bool = True,
 ) -> str:
-    """Search across structured messages, readings, and files using exact Chinese/English substring matching."""
+    """Strict exact-first search across messages, readings, files, and memories. Supports multi-keyword OR expansion (`queries`) for topic recall (e.g. ['精力', '专注', '疲劳', '睡眠']) and automatic pinyin/fuzzy-pinyin fallback only when exact search returns 0 hits."""
     with _with_db(auto_sync=auto_sync) as db:
         return _dumps(
             db.search_memory(
                 query=query,
+                queries=queries,
                 source=source,
                 person=person,
                 kind=kind,
@@ -206,10 +227,12 @@ def list_readings(
     start_time: str | None = None,
     end_time: str | None = None,
     query: str | None = None,
+    queries: list[str] | None = None,
+    compact: bool = False,
     limit: int = 30,
     auto_sync: bool = True,
 ) -> str:
-    """List captured readings across Chrome web pages, Feishu docs, WeChat Official Account articles, and Mini Programs."""
+    """List captured readings across Chrome web pages, Feishu docs, WeChat Official Account articles, and Mini Programs. Set compact=True for lightweight title/domain/url/snippet scans, or pass `queries` for OR-ranked topic recall."""
     with _with_db(auto_sync=auto_sync) as db:
         return _dumps(
             db.list_readings(
@@ -217,6 +240,8 @@ def list_readings(
                 start_time=start_time,
                 end_time=end_time,
                 query=query,
+                queries=queries,
+                compact=compact,
                 limit=limit,
             )
         )

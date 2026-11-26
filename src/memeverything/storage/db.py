@@ -20,34 +20,100 @@ def to_pinyin_key(text: str) -> str:
     return "".join(lazy_pinyin(norm, style=Style.NORMAL)).lower()
 
 
-def person_matches(query: str, chat_name: str, aliases_json: str = "[]") -> float:
-    """Return match score in [0, 1] supporting exact substring, homophone pinyin, and fuzzy name fallback."""
+def _fold_syllable(syl: str, *, fold_nl: bool = False) -> str:
+    s = syl.lower()
+    if s.startswith(("zh", "ch", "sh")):
+        s = s[0] + s[2:]
+    if fold_nl and s.startswith("n") and len(s) >= 2:
+        s = "l" + s[1:]
+    if s.endswith(("ang", "eng", "ing")):
+        s = s[:-1]
+    return s
+
+
+def to_fuzzy_pinyin_key(text: str, *, fold_nl: bool = False) -> str:
+    """Fold Chinese fuzzy-pronunciation pairs (zh/z, ch/c, sh/s, ang/an, eng/en, ing/in, optional n/l)."""
+    norm = normalize_text(text)
+    if not norm:
+        return ""
+    syllables = lazy_pinyin(norm, style=Style.NORMAL)
+    return "".join(_fold_syllable(s, fold_nl=fold_nl) for s in syllables)
+
+
+def score_person_exact(query: str, chat_name: str, aliases_json: str = "[]") -> float:
     q_raw = (query or "").strip()
     if not q_raw:
         return 1.0
-    haystack = f"{chat_name} {aliases_json}"
-    if q_raw.lower() in haystack.lower():
-        return 1.0
-
     q_norm = normalize_text(q_raw)
+    c_norm = normalize_text(chat_name)
+    try:
+        aliases = [str(a) for a in json.loads(aliases_json or "[]") if a]
+    except Exception:
+        aliases = []
+
+    if q_norm and q_norm == c_norm:
+        return 1.0
+    for alias in aliases:
+        if q_norm and q_norm == normalize_text(alias):
+            return 1.0
+    haystack = f"{chat_name} {' '.join(aliases)}"
+    if q_raw.lower() in haystack.lower():
+        return 0.98
+    if q_norm and (q_norm in c_norm or any(q_norm in normalize_text(a) for a in aliases)):
+        return 0.96
+    return 0.0
+
+
+def score_person_pinyin(query: str, chat_name: str, aliases_json: str = "[]") -> float:
+    q_py = to_pinyin_key(query)
+    if not q_py or len(q_py) < 4:
+        return 0.0
+    try:
+        aliases = [str(a) for a in json.loads(aliases_json or "[]") if a]
+    except Exception:
+        aliases = []
+    for target in [chat_name, *aliases]:
+        c_py = to_pinyin_key(target)
+        if c_py and q_py in c_py:
+            return 0.92
+    return 0.0
+
+
+def score_person_fuzzy(query: str, chat_name: str, aliases_json: str = "[]") -> float:
+    q_norm = normalize_text(query)
     c_norm = normalize_text(chat_name)
     if not q_norm or not c_norm:
         return 0.0
-    if q_norm in c_norm:
-        return 0.98
+    try:
+        aliases = [str(a) for a in json.loads(aliases_json or "[]") if a]
+    except Exception:
+        aliases = []
+    targets = [chat_name, *aliases]
 
-    # Homophone / pinyin substring match (e.g. '龚宇航' -> 'gongyuhang' matches '公宇航京东风控')
-    q_py = to_pinyin_key(q_norm)
-    c_py = to_pinyin_key(c_norm)
-    if q_py and len(q_py) >= 4 and q_py in c_py:
-        return 0.92
+    # Tier 3A: Fuzzy pinyin fold (zh/z, ch/c, sh/s, ang/an, eng/en, ing/in) -> e.g. 周雅怡 == 邹雅毅
+    q_fpy = to_fuzzy_pinyin_key(q_norm, fold_nl=False)
+    if q_fpy and len(q_fpy) >= 4:
+        for target in targets:
+            t_fpy = to_fuzzy_pinyin_key(target, fold_nl=False)
+            if t_fpy and q_fpy in t_fpy:
+                return 0.88
 
-    # Given-name suffix match for 3+ char Chinese names (e.g. '龚宇航' -> '宇航' inside '公宇航京东风控')
-    if len(q_norm) >= 3 and q_norm[1:] in c_norm:
-        return 0.85
+    # Tier 3B: Fuzzy pinyin fold with n/l
+    q_fpy_nl = to_fuzzy_pinyin_key(q_norm, fold_nl=True)
+    if q_fpy_nl and len(q_fpy_nl) >= 4:
+        for target in targets:
+            t_fpy_nl = to_fuzzy_pinyin_key(target, fold_nl=True)
+            if t_fpy_nl and q_fpy_nl in t_fpy_nl:
+                return 0.84
 
-    # Prefix / fuzzy similarity against name tokens
-    tokens = [normalize_text(tok) for tok in re.split(r"[\s\-_/（）()]+", chat_name) if tok.strip()]
+    # Tier 3C: Given-name suffix match for 3+ char Chinese names
+    if len(q_norm) >= 3:
+        for target in targets:
+            if q_norm[1:] in normalize_text(target):
+                return 0.82
+
+    # Tier 3D: Fuzzy token/pinyin similarity fallback
+    tokens = [normalize_text(tok) for target in targets for tok in re.split(r"[\s\-_/（）()]+", target) if tok.strip()]
     best_sim = 0.0
     for tok in [c_norm, *tokens]:
         if not tok:
@@ -55,14 +121,21 @@ def person_matches(query: str, chat_name: str, aliases_json: str = "[]") -> floa
         sim = difflib.SequenceMatcher(None, q_norm, tok[: max(len(q_norm), len(tok))]).ratio()
         if sim > best_sim:
             best_sim = sim
-        # Pinyin similarity on first token (handles surname + slight typo)
-        t_py = to_pinyin_key(tok)
-        if q_py and t_py:
-            py_sim = difflib.SequenceMatcher(None, q_py, t_py[: len(q_py) + 2]).ratio()
-            if py_sim > best_sim:
+        t_fpy = to_fuzzy_pinyin_key(tok, fold_nl=False)
+        if q_fpy and t_fpy:
+            py_sim = difflib.SequenceMatcher(None, q_fpy, t_fpy[: len(q_fpy) + 2]).ratio()
+            if py_sim * 0.9 > best_sim:
                 best_sim = py_sim * 0.9
+    return round(best_sim, 3) if best_sim >= 0.74 else 0.0
 
-    return best_sim if best_sim >= 0.72 else 0.0
+
+def person_matches(query: str, chat_name: str, aliases_json: str = "[]") -> float:
+    """Strict exact-first -> standard pinyin -> fuzzy-pinyin/similarity score."""
+    for fn in (score_person_exact, score_person_pinyin, score_person_fuzzy):
+        sc = fn(query, chat_name, aliases_json)
+        if sc > 0.0:
+            return sc
+    return 0.0
 
 
 def normalize_text(text: str) -> str:
@@ -601,13 +674,46 @@ class MemoryDB:
     def commit(self) -> None:
         self.conn.commit()
 
-    def _find_matching_session_rows(
+    def set_session_alias(
+        self,
+        *,
+        session_id: int,
+        aliases: list[str],
+        replace: bool = False,
+    ) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if row is None:
+            return None
+        existing = [] if replace else [str(a) for a in json.loads(row["aliases_json"] or "[]") if a]
+        merged: list[str] = []
+        seen: set[str] = set()
+        for a in [*existing, *aliases]:
+            clean = str(a).strip()
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                merged.append(clean)
+        self.conn.execute(
+            "UPDATE sessions SET aliases_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(merged, ensure_ascii=False), now_iso(), session_id),
+        )
+        self.conn.commit()
+        updated = self.conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        d = dict(updated)
+        d["aliases"] = merged
+        d["has_unopened_update"] = bool(d["has_unopened_update"])
+        return d
+
+    def _match_sessions_tiered(
         self,
         *,
         person: str,
         source: str | None = None,
-        limit: int = 5,
-    ) -> list[sqlite3.Row]:
+        limit: int = 10,
+    ) -> tuple[str | None, list[tuple[float, sqlite3.Row]]]:
+        """Strict exact-first -> standard pinyin -> fuzzy-pinyin/similarity cascade.
+
+        Never mixes lower-tier fuzzy matches when a higher tier already succeeded.
+        """
         w = ["1=1"]
         p: list[Any] = []
         if source:
@@ -617,13 +723,43 @@ class MemoryDB:
             f"SELECT * FROM sessions WHERE {' AND '.join(w)} ORDER BY COALESCE(last_message_at, last_opened_at, last_sidebar_seen_at) DESC",
             p,
         ).fetchall()
-        scored: list[tuple[float, sqlite3.Row]] = []
-        for r in all_rows:
-            score = person_matches(person, str(r["chat_name"]), str(r["aliases_json"] or "[]"))
-            if score > 0.0:
-                scored.append((score, r))
-        scored.sort(key=lambda item: item[0], reverse=True)
-        return [r for _, r in scored[:limit]]
+
+        tiers = [
+            ("exact", score_person_exact),
+            ("pinyin", score_person_pinyin),
+            ("fuzzy_pinyin", score_person_fuzzy),
+        ]
+        for tier_name, scorer in tiers:
+            scored: list[tuple[float, sqlite3.Row]] = []
+            for r in all_rows:
+                sc = scorer(person, str(r["chat_name"]), str(r["aliases_json"] or "[]"))
+                if sc > 0.0:
+                    scored.append((sc, r))
+            if scored:
+                scored.sort(key=lambda item: item[0], reverse=True)
+                return (tier_name, scored[:limit])
+        return (None, [])
+
+    def _find_matching_session_rows(
+        self,
+        *,
+        person: str,
+        source: str | None = None,
+        limit: int = 5,
+    ) -> list[sqlite3.Row]:
+        _, scored = self._match_sessions_tiered(person=person, source=source, limit=limit)
+        return [r for _, r in scored]
+
+    def _recent_snippets_for_session(self, session_id: int, limit: int = 2) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT sender_role, content FROM messages WHERE session_id = ? ORDER BY observed_at DESC, id DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+        snippets = []
+        for r in reversed(rows):
+            prefix = "[我]" if r["sender_role"] == "me" else "[对方]"
+            snippets.append(f"{prefix} {str(r['content'])[:80]}")
+        return snippets
 
     # =========================================================================
     # Query Surface (backing CLI & MCP primitives)
@@ -637,6 +773,7 @@ class MemoryDB:
         query: str | None = None,
         only_unreplied: bool = False,
         only_unopened: bool = False,
+        sort_by: str = "recent",
         limit: int = 30,
     ) -> list[dict[str, Any]]:
         st = resolve_time_bound(start_time, is_end=False)
@@ -665,45 +802,160 @@ class MemoryDB:
                       AND (? IS NULL OR m.observed_at <= ?)) AS message_count,
                    (SELECT COUNT(*) FROM artifacts a WHERE a.session_id = s.id
                       AND (? IS NULL OR a.observed_at >= ?)
-                      AND (? IS NULL OR a.observed_at <= ?)) AS artifact_count
+                      AND (? IS NULL OR a.observed_at <= ?)) AS artifact_count,
+                   (SELECT COALESCE(SUM(act.duration_seconds), 0) FROM activities act
+                      WHERE act.source = s.source AND act.subject = s.chat_name
+                      AND (? IS NULL OR act.end_at >= ?)
+                      AND (? IS NULL OR act.start_at <= ?)) AS dwell_seconds,
+                   (SELECT m2.content FROM messages m2 WHERE m2.session_id = s.id
+                      ORDER BY m2.observed_at DESC, m2.id DESC LIMIT 1) AS latest_msg_content
             FROM sessions s
             WHERE {' AND '.join(where)}
             ORDER BY COALESCE(s.last_message_at, s.last_opened_at, s.last_sidebar_seen_at) DESC
-            LIMIT ?
+            LIMIT 500
         """
-        fetch_limit = 500 if query else limit
-        full_params = [st, st, et, et, st, st, et, et, *params, fetch_limit]
+        full_params = [st, st, et, et, st, st, et, et, st, st, et, et, *params]
         rows = self.conn.execute(sql, full_params).fetchall()
-        result = []
-        for r in rows:
-            if query:
-                score = person_matches(query, str(r["chat_name"]), str(r["aliases_json"] or "[]"))
-                if score <= 0.0:
-                    continue
-            d = dict(r)
+
+        items: list[dict[str, Any]] = []
+        if query:
+            # Strict exact-first -> pinyin -> fuzzy_pinyin cascade
+            tiers = [
+                ("exact", score_person_exact),
+                ("pinyin", score_person_pinyin),
+                ("fuzzy_pinyin", score_person_fuzzy),
+            ]
+            for tier_name, scorer in tiers:
+                matched_tier = []
+                for r in rows:
+                    sc = scorer(query, str(r["chat_name"]), str(r["aliases_json"] or "[]"))
+                    if sc > 0.0:
+                        d = dict(r)
+                        d["match_mode"] = tier_name
+                        d["match_score"] = sc
+                        matched_tier.append(d)
+                if matched_tier:
+                    items = matched_tier
+                    break
+        else:
+            items = [dict(r) for r in rows]
+
+        for d in items:
             d["has_unopened_update"] = bool(d["has_unopened_update"])
-            result.append(d)
-            if len(result) >= limit:
-                break
-        return result
+            d["aliases"] = json.loads(d.get("aliases_json") or "[]")
+            snippet = d.pop("latest_msg_content", None) or d.get("last_sidebar_preview")
+            d["last_message_snippet"] = str(snippet)[:100] if snippet else None
+            d["dwell_seconds"] = int(d.get("dwell_seconds") or 0)
+
+        if query:
+            items.sort(
+                key=lambda x: (
+                    float(x.get("match_score") or 0.0),
+                    int(x.get("message_count") or 0),
+                    str(x.get("last_message_at") or x.get("last_opened_at") or ""),
+                ),
+                reverse=True,
+            )
+        elif sort_by == "frequency":
+            items.sort(
+                key=lambda x: (
+                    int(x.get("message_count") or 0),
+                    str(x.get("last_message_at") or x.get("last_opened_at") or ""),
+                ),
+                reverse=True,
+            )
+        elif sort_by == "dwell":
+            items.sort(
+                key=lambda x: (
+                    int(x.get("dwell_seconds") or 0),
+                    int(x.get("message_count") or 0),
+                ),
+                reverse=True,
+            )
+        elif sort_by == "pinyin":
+            items.sort(key=lambda x: (to_pinyin_key(str(x.get("chat_name") or "")), str(x.get("chat_name") or "")))
+        else:
+            items.sort(
+                key=lambda x: str(x.get("last_message_at") or x.get("last_opened_at") or x.get("last_sidebar_seen_at") or ""),
+                reverse=True,
+            )
+
+        return items[:limit]
 
     def get_chat_history(
         self,
         *,
-        person: str,
+        person: str | None = None,
+        session_id: int | None = None,
         source: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
         sender_role: str | None = None,
+        allow_multiple: bool = False,
         limit: int = 100,
     ) -> dict[str, Any]:
         st = resolve_time_bound(start_time, is_end=False)
         et = resolve_time_bound(end_time, is_end=True)
 
-        sessions = self._find_matching_session_rows(person=person, source=source, limit=5)
-        if not sessions:
-            return {"matched_sessions": [], "messages": []}
+        match_mode: str | None = None
+        scored_sessions: list[tuple[float, sqlite3.Row]] = []
 
+        if session_id is not None:
+            row = self.conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if row is not None:
+                match_mode = "session_id"
+                scored_sessions = [(1.0, row)]
+        elif person:
+            match_mode, scored_sessions = self._match_sessions_tiered(person=person, source=source, limit=10)
+
+        if not scored_sessions:
+            return {
+                "status": "not_found",
+                "match_mode": None,
+                "match_score": 0.0,
+                "matched_sessions": [],
+                "candidates": [],
+                "messages": [],
+            }
+
+        candidates = []
+        for sc, s in scored_sessions:
+            candidates.append(
+                {
+                    "session_id": int(s["id"]),
+                    "source": s["source"],
+                    "chat_name": s["chat_name"],
+                    "chat_type": s["chat_type"],
+                    "aliases": json.loads(s["aliases_json"] or "[]"),
+                    "last_message_at": s["last_message_at"],
+                    "last_sender_role": s["last_sender_role"],
+                    "match_mode": match_mode,
+                    "match_score": sc,
+                    "recent_snippets": self._recent_snippets_for_session(int(s["id"]), limit=2),
+                }
+            )
+
+        # Entity disambiguation: when >= 2 sessions match (e.g. same-name contacts across WeChat/Feishu
+        # or two contacts with the same name), do not mix their messages unless allow_multiple=True.
+        if len(scored_sessions) > 1 and not allow_multiple:
+            # If the top match is an exact 1.0 unique winner and second is strictly lower (< 0.99), auto-select top.
+            top_sc = scored_sessions[0][0]
+            second_sc = scored_sessions[1][0]
+            if not (match_mode == "exact" and top_sc >= 1.0 and second_sc < 1.0):
+                return {
+                    "status": "ambiguous",
+                    "match_mode": match_mode,
+                    "match_score": top_sc,
+                    "matched_sessions": [dict(s) for _, s in scored_sessions],
+                    "candidates": candidates,
+                    "messages": [],
+                    "hint": "Multiple sessions matched. Pass session_id (or source) to disambiguate, or set allow_multiple=True.",
+                }
+            scored_sessions = [scored_sessions[0]]
+            candidates = [candidates[0]]
+
+        sessions = [s for _, s in scored_sessions]
+        top_score = scored_sessions[0][0]
         session_ids = [int(s["id"]) for s in sessions]
         placeholders = ",".join("?" for _ in session_ids)
         m_where = [f"m.session_id IN ({placeholders})"]
@@ -743,15 +995,21 @@ class MemoryDB:
             d["attachments"] = attachments_by_msg.get(int(r["id"]), [])
             messages.append(d)
 
+        status = "ok" if match_mode in ("exact", "session_id") else "fuzzy_matched"
         return {
+            "status": status,
+            "match_mode": match_mode,
+            "match_score": top_score,
             "matched_sessions": [dict(s) for s in sessions],
+            "candidates": candidates,
             "messages": messages,
         }
 
     def search_memory(
         self,
         *,
-        query: str,
+        query: str | None = None,
+        queries: list[str] | None = None,
         source: str | None = None,
         person: str | None = None,
         kind: str = "all",
@@ -759,15 +1017,40 @@ class MemoryDB:
         end_time: str | None = None,
         limit: int = 30,
     ) -> dict[str, Any]:
+        """Strict exact-first search supporting single query or multi-keyword OR expansion (`queries`).
+
+        Only falls back to standard pinyin -> fuzzy-pinyin when exact substring matching returns 0 hits.
+        """
         st = resolve_time_bound(start_time, is_end=False)
         et = resolve_time_bound(end_time, is_end=True)
-        like = f"%{query}%"
-        norm_like = f"%{normalize_text(query)}%"
-        out: dict[str, Any] = {"query": query, "messages": [], "readings": [], "artifacts": [], "memories": []}
+
+        terms: list[str] = []
+        for raw in [*(queries or []), *([query] if query else [])]:
+            t = (raw or "").strip()
+            if t and t not in terms:
+                terms.append(t)
+        if not terms:
+            return {"query": query, "queries": [], "match_mode": None, "messages": [], "readings": [], "artifacts": [], "memories": []}
+
+        out: dict[str, Any] = {
+            "query": query or terms[0],
+            "queries": terms,
+            "match_mode": "exact",
+            "messages": [],
+            "readings": [],
+            "artifacts": [],
+            "memories": [],
+        }
 
         if kind in ("all", "message"):
-            w = ["(m.content LIKE ? OR m.normalized_content LIKE ? OR s.chat_name LIKE ?)"]
-            p: list[Any] = [like, norm_like, like]
+            or_clauses = []
+            or_params: list[Any] = []
+            for t in terms:
+                or_clauses.append("(m.content LIKE ? OR m.normalized_content LIKE ? OR s.chat_name LIKE ?)")
+                or_params.extend([f"%{t}%", f"%{normalize_text(t)}%", f"%{t}%"])
+
+            w: list[str] | None = [f"({' OR '.join(or_clauses)})"]
+            p: list[Any] = [*or_params]
             if source:
                 w.append("m.source = ?")
                 p.append(source)
@@ -795,74 +1078,106 @@ class MemoryDB:
                     ORDER BY m.observed_at DESC, m.id DESC
                     LIMIT ?
                     """,
-                    [*p, limit],
+                    [*p, limit * 3],
                 ).fetchall()
-                out["messages"] = [dict(r) for r in rows]
+                ranked_msgs = []
+                for r in rows:
+                    d = dict(r)
+                    blob = f"{d['chat_name']} {d['content']}".lower()
+                    matched_terms = [t for t in terms if t.lower() in blob or normalize_text(t) in d["normalized_content"]]
+                    d["matched_terms"] = matched_terms
+                    d["match_mode"] = "exact"
+                    ranked_msgs.append(d)
+                ranked_msgs.sort(key=lambda x: (len(x["matched_terms"]), str(x["observed_at"])), reverse=True)
+                out["messages"] = ranked_msgs[:limit]
 
-                # Homophone / pinyin fallback when exact substring returns 0 hits
+                # Strict fallback: only run pinyin -> fuzzy-pinyin when exact substring returns 0 hits
                 if not out["messages"]:
-                    q_py = to_pinyin_key(query)
-                    if q_py and len(q_py) >= 4:
-                        fw = ["1=1"]
-                        fp: list[Any] = []
-                        if source:
-                            fw.append("m.source = ?")
-                            fp.append(source)
-                        if st:
-                            fw.append("m.observed_at >= ?")
-                            fp.append(st)
-                        if et:
-                            fw.append("m.observed_at <= ?")
-                            fp.append(et)
-                        cand_rows = self.conn.execute(
-                            f"""
-                            SELECT m.*, s.chat_name
-                            FROM messages m JOIN sessions s ON s.id = m.session_id
-                            WHERE {' AND '.join(fw)}
-                            ORDER BY m.observed_at DESC, m.id DESC
-                            LIMIT 400
-                            """,
-                            fp,
-                        ).fetchall()
+                    fw = ["1=1"]
+                    fp: list[Any] = []
+                    if source:
+                        fw.append("m.source = ?")
+                        fp.append(source)
+                    if person:
+                        matched_sids = [int(r["id"]) for r in self._find_matching_session_rows(person=person, source=source, limit=10)]
+                        if matched_sids:
+                            ph = ",".join("?" for _ in matched_sids)
+                            fw.append(f"m.session_id IN ({ph})")
+                            fp.extend(matched_sids)
+                    if st:
+                        fw.append("m.observed_at >= ?")
+                        fp.append(st)
+                    if et:
+                        fw.append("m.observed_at <= ?")
+                        fp.append(et)
+                    cand_rows = self.conn.execute(
+                        f"""
+                        SELECT m.*, s.chat_name
+                        FROM messages m JOIN sessions s ON s.id = m.session_id
+                        WHERE {' AND '.join(fw)}
+                        ORDER BY m.observed_at DESC, m.id DESC
+                        LIMIT 400
+                        """,
+                        fp,
+                    ).fetchall()
+                    for mode_name, key_fn in (("pinyin", to_pinyin_key), ("fuzzy_pinyin", to_fuzzy_pinyin_key)):
+                        term_keys = [(t, key_fn(t)) for t in terms if len(key_fn(t)) >= 4]
+                        if not term_keys:
+                            continue
                         fuzzy_hits = []
                         for r in cand_rows:
-                            if q_py in to_pinyin_key(f"{r['chat_name']} {r['content']}"):
-                                fuzzy_hits.append(dict(r))
+                            rk = key_fn(f"{r['chat_name']} {r['content']}")
+                            hits = [t for t, tk in term_keys if tk in rk]
+                            if hits:
+                                d = dict(r)
+                                d["matched_terms"] = hits
+                                d["match_mode"] = mode_name
+                                fuzzy_hits.append(d)
                                 if len(fuzzy_hits) >= limit:
                                     break
-                        out["messages"] = fuzzy_hits
+                        if fuzzy_hits:
+                            out["messages"] = fuzzy_hits
+                            out["match_mode"] = mode_name
+                            break
 
         if kind in ("all", "reading"):
-            w = ["(title LIKE ? OR content_excerpt LIKE ? OR COALESCE(author_or_domain, '') LIKE ? OR COALESCE(url, '') LIKE ?)"]
-            p = [like, like, like, like]
-            if source:
-                w.append("source LIKE ?")
-                p.append(f"{source}%")
-            if st:
-                w.append("last_seen_at >= ?")
-                p.append(st)
-            if et:
-                w.append("last_seen_at <= ?")
-                p.append(et)
-            rows = self.conn.execute(
-                f"SELECT * FROM readings WHERE {' AND '.join(w)} ORDER BY last_seen_at DESC LIMIT ?",
-                [*p, limit],
-            ).fetchall()
-            out["readings"] = [dict(r) for r in rows]
-
-        if kind in ("all", "artifact"):
-            out["artifacts"] = self.find_files(
-                query=query,
+            out["readings"] = self.list_readings(
                 source=source,
-                person=person,
                 start_time=start_time,
                 end_time=end_time,
-                include_unlinked=True,
+                queries=terms,
                 limit=limit,
             )
 
+        if kind in ("all", "artifact"):
+            seen_art: set[str] = set()
+            merged_art: list[dict[str, Any]] = []
+            for t in terms:
+                for item in self.find_files(
+                    query=t,
+                    source=source,
+                    person=person,
+                    start_time=start_time,
+                    end_time=end_time,
+                    include_unlinked=True,
+                    limit=limit,
+                ):
+                    key = str(item.get("local_path") or f"{item.get('message_id')}:{item.get('display_name')}")
+                    if key not in seen_art:
+                        seen_art.add(key)
+                        merged_art.append(item)
+            out["artifacts"] = merged_art[:limit]
+
         if kind in ("all", "memory"):
-            out["memories"] = self.list_memories(query=query, limit=limit)
+            seen_mem: set[int] = set()
+            merged_mem: list[dict[str, Any]] = []
+            for t in terms:
+                for item in self.list_memories(query=t, limit=limit):
+                    mid = int(item["id"])
+                    if mid not in seen_mem:
+                        seen_mem.add(mid)
+                        merged_mem.append(item)
+            out["memories"] = merged_mem[:limit]
 
         return out
 
@@ -1116,29 +1431,71 @@ class MemoryDB:
         start_time: str | None = None,
         end_time: str | None = None,
         query: str | None = None,
+        queries: list[str] | None = None,
+        compact: bool = False,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
         st = resolve_time_bound(start_time, is_end=False)
         et = resolve_time_bound(end_time, is_end=True)
+
+        terms: list[str] = []
+        for raw in [*(queries or []), *([query] if query else [])]:
+            t = (raw or "").strip()
+            if t and t not in terms:
+                terms.append(t)
+
         w = ["1=1"]
         p: list[Any] = []
         if source:
             w.append("source LIKE ?")
             p.append(f"{source}%")
-        if query:
-            w.append("(title LIKE ? OR content_excerpt LIKE ?)")
-            p.extend([f"%{query}%", f"%{query}%"])
         if st:
             w.append("last_seen_at >= ?")
             p.append(st)
         if et:
             w.append("last_seen_at <= ?")
             p.append(et)
+
+        if terms:
+            or_clauses = []
+            for t in terms:
+                or_clauses.append("(title LIKE ? OR content_excerpt LIKE ? OR COALESCE(author_or_domain, '') LIKE ? OR COALESCE(url, '') LIKE ?)")
+                p.extend([f"%{t}%", f"%{t}%", f"%{t}%", f"%{t}%"])
+            w.append(f"({' OR '.join(or_clauses)})")
+
         rows = self.conn.execute(
             f"SELECT * FROM readings WHERE {' AND '.join(w)} ORDER BY last_seen_at DESC LIMIT ?",
-            [*p, limit],
+            [*p, limit * 3 if terms else limit],
         ).fetchall()
-        return [dict(r) for r in rows]
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            if terms:
+                blob = f"{d['title']} {d.get('author_or_domain') or ''} {d.get('url') or ''} {d.get('content_excerpt') or ''}".lower()
+                d["matched_terms"] = [t for t in terms if t.lower() in blob]
+            items.append(d)
+
+        if terms:
+            items.sort(key=lambda x: (len(x.get("matched_terms") or []), int(x.get("dwell_seconds") or 0), str(x["last_seen_at"])), reverse=True)
+            items = items[:limit]
+
+        if compact:
+            return [
+                {
+                    "id": d["id"],
+                    "source": d["source"],
+                    "title": d["title"],
+                    "author_or_domain": d["author_or_domain"],
+                    "url": d["url"],
+                    "dwell_seconds": d["dwell_seconds"],
+                    "last_seen_at": d["last_seen_at"],
+                    "snippet": (d.get("content_excerpt") or "")[:180],
+                    **({"matched_terms": d["matched_terms"]} if "matched_terms" in d else {}),
+                }
+                for d in items
+            ]
+        return items
 
     def get_time_stats(
         self,

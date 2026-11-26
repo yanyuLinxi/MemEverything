@@ -155,10 +155,10 @@ class ScreenpipeClient:
         return records
 
     def fetch_frame_image(self, frame_id: int):
-        """Fetch decoded PIL Image for optional 1px bubble-color disambiguation."""
+        """Fetch decoded PIL Image for optional 1px bubble-color disambiguation (fast timeout)."""
         from PIL import Image
 
-        resp = self._client.get(f"/frames/{int(frame_id)}")
+        resp = self._client.get(f"/frames/{int(frame_id)}", timeout=1.5)
         if resp.status_code != 200 or not resp.content:
             return None
         content_type = resp.headers.get("content-type", "")

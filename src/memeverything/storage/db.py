@@ -8,7 +8,61 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from pypinyin import Style, lazy_pinyin
+
 from ..time_utils import now_iso, parse_timestamp, resolve_time_bound
+
+
+def to_pinyin_key(text: str) -> str:
+    norm = normalize_text(text)
+    if not norm:
+        return ""
+    return "".join(lazy_pinyin(norm, style=Style.NORMAL)).lower()
+
+
+def person_matches(query: str, chat_name: str, aliases_json: str = "[]") -> float:
+    """Return match score in [0, 1] supporting exact substring, homophone pinyin, and fuzzy name fallback."""
+    q_raw = (query or "").strip()
+    if not q_raw:
+        return 1.0
+    haystack = f"{chat_name} {aliases_json}"
+    if q_raw.lower() in haystack.lower():
+        return 1.0
+
+    q_norm = normalize_text(q_raw)
+    c_norm = normalize_text(chat_name)
+    if not q_norm or not c_norm:
+        return 0.0
+    if q_norm in c_norm:
+        return 0.98
+
+    # Homophone / pinyin substring match (e.g. '龚宇航' -> 'gongyuhang' matches '公宇航京东风控')
+    q_py = to_pinyin_key(q_norm)
+    c_py = to_pinyin_key(c_norm)
+    if q_py and len(q_py) >= 4 and q_py in c_py:
+        return 0.92
+
+    # Given-name suffix match for 3+ char Chinese names (e.g. '龚宇航' -> '宇航' inside '公宇航京东风控')
+    if len(q_norm) >= 3 and q_norm[1:] in c_norm:
+        return 0.85
+
+    # Prefix / fuzzy similarity against name tokens
+    tokens = [normalize_text(tok) for tok in re.split(r"[\s\-_/（）()]+", chat_name) if tok.strip()]
+    best_sim = 0.0
+    for tok in [c_norm, *tokens]:
+        if not tok:
+            continue
+        sim = difflib.SequenceMatcher(None, q_norm, tok[: max(len(q_norm), len(tok))]).ratio()
+        if sim > best_sim:
+            best_sim = sim
+        # Pinyin similarity on first token (handles surname + slight typo)
+        t_py = to_pinyin_key(tok)
+        if q_py and t_py:
+            py_sim = difflib.SequenceMatcher(None, q_py, t_py[: len(q_py) + 2]).ratio()
+            if py_sim > best_sim:
+                best_sim = py_sim * 0.9
+
+    return best_sim if best_sim >= 0.72 else 0.0
 
 
 def normalize_text(text: str) -> str:
@@ -479,6 +533,30 @@ class MemoryDB:
     def commit(self) -> None:
         self.conn.commit()
 
+    def _find_matching_session_rows(
+        self,
+        *,
+        person: str,
+        source: str | None = None,
+        limit: int = 5,
+    ) -> list[sqlite3.Row]:
+        w = ["1=1"]
+        p: list[Any] = []
+        if source:
+            w.append("source = ?")
+            p.append(source)
+        all_rows = self.conn.execute(
+            f"SELECT * FROM sessions WHERE {' AND '.join(w)} ORDER BY COALESCE(last_message_at, last_opened_at, last_sidebar_seen_at) DESC",
+            p,
+        ).fetchall()
+        scored: list[tuple[float, sqlite3.Row]] = []
+        for r in all_rows:
+            score = person_matches(person, str(r["chat_name"]), str(r["aliases_json"] or "[]"))
+            if score > 0.0:
+                scored.append((score, r))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [r for _, r in scored[:limit]]
+
     # =========================================================================
     # Query Surface (backing CLI & MCP primitives)
     # =========================================================================
@@ -501,10 +579,6 @@ class MemoryDB:
         if source:
             where.append("s.source = ?")
             params.append(source)
-        if query:
-            where.append("(s.chat_name LIKE ? OR s.aliases_json LIKE ?)")
-            like = f"%{query}%"
-            params.extend([like, like])
         if only_unreplied:
             where.append("s.last_sender_role = 'other'")
         if only_unopened:
@@ -529,13 +603,20 @@ class MemoryDB:
             ORDER BY COALESCE(s.last_message_at, s.last_opened_at, s.last_sidebar_seen_at) DESC
             LIMIT ?
         """
-        full_params = [st, st, et, et, st, st, et, et, *params, limit]
+        fetch_limit = 500 if query else limit
+        full_params = [st, st, et, et, st, st, et, et, *params, fetch_limit]
         rows = self.conn.execute(sql, full_params).fetchall()
         result = []
         for r in rows:
+            if query:
+                score = person_matches(query, str(r["chat_name"]), str(r["aliases_json"] or "[]"))
+                if score <= 0.0:
+                    continue
             d = dict(r)
             d["has_unopened_update"] = bool(d["has_unopened_update"])
             result.append(d)
+            if len(result) >= limit:
+                break
         return result
 
     def get_chat_history(
@@ -551,16 +632,7 @@ class MemoryDB:
         st = resolve_time_bound(start_time, is_end=False)
         et = resolve_time_bound(end_time, is_end=True)
 
-        s_where = ["(chat_name LIKE ? OR aliases_json LIKE ?)"]
-        s_params: list[Any] = [f"%{person}%", f"%{person}%"]
-        if source:
-            s_where.append("source = ?")
-            s_params.append(source)
-
-        sessions = self.conn.execute(
-            f"SELECT * FROM sessions WHERE {' AND '.join(s_where)} ORDER BY COALESCE(last_message_at, last_opened_at) DESC LIMIT 5",
-            s_params,
-        ).fetchall()
+        sessions = self._find_matching_session_rows(person=person, source=source, limit=5)
         if not sessions:
             return {"matched_sessions": [], "messages": []}
 
@@ -632,25 +704,32 @@ class MemoryDB:
                 w.append("m.source = ?")
                 p.append(source)
             if person:
-                w.append("s.chat_name LIKE ?")
-                p.append(f"%{person}%")
-            if st:
-                w.append("m.observed_at >= ?")
-                p.append(st)
-            if et:
-                w.append("m.observed_at <= ?")
-                p.append(et)
-            rows = self.conn.execute(
-                f"""
-                SELECT m.*, s.chat_name
-                FROM messages m JOIN sessions s ON s.id = m.session_id
-                WHERE {' AND '.join(w)}
-                ORDER BY m.observed_at DESC, m.id DESC
-                LIMIT ?
-                """,
-                [*p, limit],
-            ).fetchall()
-            out["messages"] = [dict(r) for r in rows]
+                matched_sids = [int(r["id"]) for r in self._find_matching_session_rows(person=person, source=source, limit=10)]
+                if not matched_sids:
+                    out["messages"] = []
+                    w = None
+                else:
+                    ph = ",".join("?" for _ in matched_sids)
+                    w.append(f"m.session_id IN ({ph})")
+                    p.extend(matched_sids)
+            if w is not None:
+                if st:
+                    w.append("m.observed_at >= ?")
+                    p.append(st)
+                if et:
+                    w.append("m.observed_at <= ?")
+                    p.append(et)
+                rows = self.conn.execute(
+                    f"""
+                    SELECT m.*, s.chat_name
+                    FROM messages m JOIN sessions s ON s.id = m.session_id
+                    WHERE {' AND '.join(w)}
+                    ORDER BY m.observed_at DESC, m.id DESC
+                    LIMIT ?
+                    """,
+                    [*p, limit],
+                ).fetchall()
+                out["messages"] = [dict(r) for r in rows]
 
         if kind in ("all", "reading"):
             w = ["(title LIKE ? OR content_excerpt LIKE ? OR COALESCE(author_or_domain, '') LIKE ?)"]
@@ -708,8 +787,12 @@ class MemoryDB:
             w.append("a.source = ?")
             p.append(source)
         if person:
-            w.append("s.chat_name LIKE ?")
-            p.append(f"%{person}%")
+            matched_sids = [int(r["id"]) for r in self._find_matching_session_rows(person=person, source=source, limit=10)]
+            if not matched_sids:
+                return []
+            ph = ",".join("?" for _ in matched_sids)
+            w.append(f"a.session_id IN ({ph})")
+            p.extend(matched_sids)
         if query:
             w.append("(a.display_name LIKE ? OR COALESCE(a.local_path, '') LIKE ? OR COALESCE(m.content, '') LIKE ?)")
             like = f"%{query}%"

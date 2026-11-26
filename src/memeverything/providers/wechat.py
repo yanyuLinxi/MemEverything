@@ -80,30 +80,43 @@ def _group_into_lines(elements: list[FrameElement], y_tol: float = 0.012) -> lis
     lines: list[_Line] = []
     for g in groups:
         g.sort(key=lambda x: x.left or 0.0)
-        # Join adjacent tokens cleanly (space between Latin/digits or separate blocks)
-        parts: list[str] = []
-        prev_right: float | None = None
+        # Split into separate segments if there is a wide horizontal gap (> 0.075),
+        # preventing side-by-side windows or columns from concatenating into one line.
+        segments: list[list[FrameElement]] = []
         for x in g:
-            t = x.text.strip()
-            if not t:
+            if not segments:
+                segments.append([x])
+            else:
+                prev_r = segments[-1][-1].right or 0.0
+                if (x.left or 0.0) - prev_r > 0.075:
+                    segments.append([x])
+                else:
+                    segments[-1].append(x)
+
+        for seg in segments:
+            parts: list[str] = []
+            prev_right: float | None = None
+            for x in seg:
+                t = x.text.strip()
+                if not t:
+                    continue
+                if prev_right is not None and (x.left or 0.0) - prev_right > 0.004:
+                    parts.append(" ")
+                parts.append(t)
+                prev_right = x.right
+            text = re.sub(r"\s+", " ", "".join(parts)).strip()
+            if not text:
                 continue
-            if prev_right is not None and (x.left or 0.0) - prev_right > 0.004:
-                parts.append(" ")
-            parts.append(t)
-            prev_right = x.right
-        text = re.sub(r"\s+", " ", "".join(parts)).strip()
-        if not text:
-            continue
-        lines.append(
-            _Line(
-                left=min(x.left or 0.0 for x in g),
-                right=max(x.right or 0.0 for x in g),
-                top=min(x.top or 0.0 for x in g),
-                bottom=max(x.bottom or 0.0 for x in g),
-                text=text,
-                elements=g,
+            lines.append(
+                _Line(
+                    left=min(x.left or 0.0 for x in seg),
+                    right=max(x.right or 0.0 for x in seg),
+                    top=min(x.top or 0.0 for x in seg),
+                    bottom=max(x.bottom or 0.0 for x in seg),
+                    text=text,
+                    elements=seg,
+                )
             )
-        )
     lines.sort(key=lambda ln: (ln.top, ln.left))
     return lines
 
@@ -215,28 +228,37 @@ class WeChatProvider:
             return None
         chat_left = max(0.0, (title_elems[0].left or 0.0) - 0.008)
 
-        # 3. Dynamic anchor: Right boundary & bottom boundary (via "发送" / "Send" button or top-right icons)
+        # 3. Dynamic anchor: Right boundary & bottom boundary (strictly bound to WeChat window,
+        # never expanding into side-by-side windows such as Official Account readers or Feishu)
         send_candidates = [
             e for e in elems
             if e.text.strip() in ("发送", "Send")
             and (e.left or 0.0) > chat_left + 0.10
             and (e.top or 0.0) > top_y + 0.25
         ]
-        top_right_elems = [
+        top_menu_candidates = [
             e for e in elems
-            if abs((e.top or 0.0) - top_y) <= 0.03 and (e.left or 0.0) > chat_left + 0.10
+            if abs((e.top or 0.0) - top_y) <= 0.03
+            and (e.left or 0.0) > chat_left + 0.10
+            and e.text.strip() in ("⋯", "...", "••", "⋯••")
         ]
 
         if send_candidates:
-            send_el = max(send_candidates, key=lambda e: (e.top or 0.0, e.right or 0.0))
-            chat_right = max((send_el.right or 0.0) + 0.025, max((e.right or 0.0) for e in elems))
+            # Prefer the leftmost valid Send button belonging to this WeChat window
+            send_el = min(send_candidates, key=lambda e: e.left or 1.0)
+            chat_right = (send_el.right or 0.0) + 0.025
             win_h = max((send_el.bottom or 0.0) - top_y, 0.25)
             # Exclude bottom composer box (~16% of window height above send button)
             chat_bottom = (send_el.top or 1.0) - 0.16 * win_h
+        elif top_menu_candidates:
+            menu_el = min(top_menu_candidates, key=lambda e: e.left or 1.0)
+            chat_right = (menu_el.right or 0.0) + 0.015
+            in_win = [e for e in elems if (e.right or 0.0) <= chat_right + 0.02]
+            win_bottom = max((e.bottom or 0.0) for e in in_win) if in_win else 0.9
+            win_h = max(win_bottom - top_y, 0.25)
+            chat_bottom = win_bottom - 0.18 * win_h
         else:
-            chat_right = max(
-                [(e.right or 0.0) for e in top_right_elems] + [(e.right or 0.0) for e in elems]
-            )
+            chat_right = max((e.right or 0.0) for e in elems)
             win_bottom = max((e.bottom or 0.0) for e in elems)
             win_h = max(win_bottom - top_y, 0.25)
             chat_bottom = win_bottom - 0.18 * win_h

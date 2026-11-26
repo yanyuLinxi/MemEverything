@@ -8,6 +8,7 @@ from typing import Any
 import click
 
 from .config import load_config
+from .memory_layer import save_markdown_memory
 from .storage import MemoryDB
 from .sync import run_sync
 
@@ -34,11 +35,12 @@ def cli() -> None:
 @cli.command()
 @click.option("--max-frames", default=500, show_default=True, help="Max Screenpipe frames to process")
 @click.option("--no-files", is_flag=True, help="Skip scanning WeChat local msg/file directory")
-def sync(max_frames: int, no_files: bool) -> None:
-    """Incrementally sync Screenpipe frames and local files into memeverything.sqlite."""
+@click.option("--no-chrome", is_flag=True, help="Skip syncing Chrome local History & Downloads")
+def sync(max_frames: int, no_files: bool, no_chrome: bool) -> None:
+    """Incrementally sync Screenpipe frames, WeChat files, and Chrome History/Downloads."""
     cfg = load_config()
     with MemoryDB(cfg.db_path) as db:
-        stats = run_sync(cfg, db, max_frames=max_frames, sync_files=not no_files)
+        stats = run_sync(cfg, db, max_frames=max_frames, sync_files=not no_files, sync_chrome=not no_chrome)
     _emit(asdict(stats))
 
 
@@ -131,7 +133,7 @@ def history(
 @click.argument("query")
 @click.option("--source", default=None)
 @click.option("--person", default=None)
-@click.option("--kind", default="all", type=click.Choice(["all", "message", "reading", "artifact"]))
+@click.option("--kind", default="all", type=click.Choice(["all", "message", "reading", "artifact", "memory"]))
 @click.option("--start", "start_time", default=None)
 @click.option("--end", "end_time", default=None)
 @click.option("--limit", default=30, show_default=True)
@@ -251,6 +253,68 @@ def readings(source: str | None, start_time: str | None, end_time: str | None, q
     with MemoryDB(cfg.db_path) as db:
         res = db.list_readings(source=source, start_time=start_time, end_time=end_time, query=query, limit=limit)
     _emit(res)
+
+
+@cli.command("browser-stats")
+@click.option("--start", "start_time", default="today", show_default=True)
+@click.option("--end", "end_time", default=None)
+@click.option("--group-by", default="domain", type=click.Choice(["domain", "category", "page", "hour"]))
+@click.option("--limit", default=30, show_default=True)
+@click.option("--sync/--no-sync", "do_sync", default=False)
+def browser_stats(start_time: str, end_time: str | None, group_by: str, limit: int, do_sync: bool) -> None:
+    """Detailed Chrome browsing time & share breakdown (domain / category / page / hour)."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        _maybe_sync(cfg, db, do_sync)
+        res = db.get_browser_stats(start_time=start_time, end_time=end_time, group_by=group_by, limit=limit)
+    _emit(res)
+
+
+@cli.group()
+def memory() -> None:
+    """Manage durable Obelisk-style Markdown memories."""
+
+
+@memory.command("save")
+@click.argument("title")
+@click.argument("content")
+@click.option("--summary", default="")
+@click.option("--tag", "tags", multiple=True)
+def memory_save(title: str, content: str, summary: str, tags: tuple[str, ...]) -> None:
+    """Save a durable Markdown memory and register it in memeverything.sqlite."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        res = save_markdown_memory(
+            db=db,
+            memories_dir=cfg.memories_dir,
+            title=title,
+            content=content,
+            summary=summary,
+            tags=list(tags),
+        )
+    _emit(res)
+
+
+@memory.command("list")
+@click.option("--tag", default=None)
+@click.option("--query", default=None)
+@click.option("--limit", default=30, show_default=True)
+def memory_list(tag: str | None, query: str | None, limit: int) -> None:
+    """List registered durable memories."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        res = db.list_memories(tag=tag, query=query, limit=limit)
+    _emit(res)
+
+
+@memory.command("delete")
+@click.argument("memory_id", type=int)
+def memory_delete(memory_id: int) -> None:
+    """Delete a registered memory by ID."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        ok = db.delete_memory(memory_id)
+    _emit({"deleted": ok, "id": memory_id})
 
 
 if __name__ == "__main__":

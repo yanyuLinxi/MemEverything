@@ -222,9 +222,12 @@ def test_e2e_full_pipeline_homophone_isolation_files_and_cursor(tmp_path: Path):
     cfg = MemConfig(
         home_dir=home,
         db_path=home / "memeverything.sqlite",
+        memories_dir=home / "memories",
+        categories_path=home / "categories.json",
         screenpipe_url="http://127.0.0.1:3030",
         screenpipe_api_key="test-token",
         wechat_file_roots=(wx_files_root,),
+        chrome_history_paths=(),
         enable_pixel_color_fallback=True,
     )
 
@@ -320,9 +323,12 @@ def test_e2e_cli_and_mcp_stdio_roundtrip(tmp_path: Path):
     cfg = MemConfig(
         home_dir=home,
         db_path=home / "memeverything.sqlite",
+        memories_dir=home / "memories",
+        categories_path=home / "categories.json",
         screenpipe_url="http://127.0.0.1:3030",
         screenpipe_api_key="test-token",
         wechat_file_roots=(wx_files_root,),
+        chrome_history_paths=(),
         enable_pixel_color_fallback=True,
     )
     frames, images = _build_realistic_e2e_frames()
@@ -406,6 +412,217 @@ def test_e2e_cli_and_mcp_stdio_roundtrip(tmp_path: Path):
         assert len(bundle_data["readings"]) == 1
         assert any("付民康" in c["chat_name"] for c in bundle_data["unreplied_chats"])
         assert any("1037 项目组" in c["chat_name"] for c in bundle_data["unopened_alerts"])
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_e2e_all_platforms_chrome_wechat_appex_memory_and_fuzzy_search(tmp_path: Path):
+    """Full Phase 1+2+3 E2E: WeChat + Feishu + Chrome History/Downloads + WeChatAppEx + Memory Layer + Fuzzy Search + MCP stdio."""
+    import sqlite3
+    from datetime import datetime, timezone
+    from memeverything.sources.chrome_history import CHROME_EPOCH_OFFSET_SECONDS
+
+    home = tmp_path / "memhome_all"
+    wx_files_root = tmp_path / "wx_files_all"
+    _seed_wechat_files(wx_files_root)
+
+    # Create a realistic Chrome History + Downloads DB
+    hist_path = tmp_path / "ChromeHistory"
+    con = sqlite3.connect(str(hist_path))
+    con.executescript(
+        """
+        CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+        CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, visit_duration INTEGER);
+        CREATE TABLE downloads (id INTEGER PRIMARY KEY, target_path TEXT, total_bytes INTEGER, start_time INTEGER, tab_url TEXT, referrer TEXT);
+        """
+    )
+
+    def c_us(iso: str) -> int:
+        return int((datetime.fromisoformat(iso).astimezone(timezone.utc).timestamp() + CHROME_EPOCH_OFFSET_SECONDS) * 1_000_000)
+
+    con.execute("INSERT INTO urls VALUES (1, 'https://github.com/yanyuLinxi/MemEverything', 'yanyuLinxi/MemEverything · GitHub', 4, ?)", (c_us("2026-11-26T16:00:00+08:00"),))
+    con.execute("INSERT INTO urls VALUES (2, 'https://www.zhihu.com/question/999', '(5 封私信) 本地 AI 记忆工具对比 - 知乎', 2, ?)", (c_us("2026-11-26T16:20:00+08:00"),))
+    con.execute("INSERT INTO visits VALUES (1, 1, ?, ?)", (c_us("2026-11-26T16:00:00+08:00"), 900 * 1_000_000))
+    con.execute("INSERT INTO visits VALUES (2, 2, ?, ?)", (c_us("2026-11-26T16:20:00+08:00"), 300 * 1_000_000))
+    con.execute(
+        "INSERT INTO downloads VALUES (1, '/Users/linxi/Downloads/Agent架构图.pdf', 880000, ?, 'https://github.com/yanyuLinxi/MemEverything', '')",
+        (c_us("2026-11-26T16:05:00+08:00"),),
+    )
+    con.commit()
+    con.close()
+
+    base_frames, images = _build_realistic_e2e_frames()
+    extra_frames = [
+        # Chrome frame (body text + top tab strip noise)
+        FrameRecord(
+            id=201,
+            timestamp="2026-11-26T16:02:00+08:00",
+            app_name="Google Chrome",
+            window_name="yanyuLinxi/MemEverything · GitHub - Google Chrome",
+            browser_url=None,
+            focused=True,
+            elements=[
+                _ax(201, 1, "AXRadioButton", "固定标签 - 内存 1.2 GB", 0.05, 0.02, 0.15, 0.02),
+                _ax(201, 2, "AXStaticText", "MemEverything 统一本地记忆底座支持多平台增量同步", 0.15, 0.25, 0.65, 0.02),
+            ],
+        ),
+        # WeChatAppEx Official Account article
+        FrameRecord(
+            id=202,
+            timestamp="2026-11-26T19:10:00+08:00",
+            app_name="WeChatAppEx",
+            window_name="深度解析 MCP 协议实战",
+            browser_url=None,
+            focused=True,
+            elements=[
+                _ocr(202, 1, "深度解析 MCP 协议实战", 0.20, 0.12, 0.35),
+                _ocr(202, 2, "原创", 0.20, 0.16, 0.03),
+                _ocr(202, 3, "极客前沿", 0.24, 0.16, 0.06),
+                _ocr(202, 4, "2026年11月26日 18:00", 0.32, 0.16, 0.12),
+                _ocr(202, 5, "通过 stdio 暴露正交原语是本地 Agent 记忆系统的最佳实践。", 0.20, 0.24, 0.45),
+                _ocr(202, 6, "阅读 5.2万 赞 180 在看 45", 0.20, 0.85, 0.20),
+            ],
+        ),
+        # WeChatAppEx Mini Program
+        FrameRecord(
+            id=203,
+            timestamp="2026-11-26T19:12:00+08:00",
+            app_name="WeChatAppEx",
+            window_name="航旅纵横",
+            browser_url=None,
+            focused=True,
+            elements=[
+                _ocr(203, 1, "小程序", 0.15, 0.05, 0.04),
+                _ocr(203, 2, "MU2451 武汉天河 -> 北京大兴 08:30 起飞 登机口 B12", 0.20, 0.30, 0.40),
+            ],
+        ),
+    ]
+
+    cfg = MemConfig(
+        home_dir=home,
+        db_path=home / "memeverything.sqlite",
+        memories_dir=home / "memories",
+        categories_path=home / "categories.json",
+        screenpipe_url="http://127.0.0.1:3030",
+        screenpipe_api_key="test-token",
+        wechat_file_roots=(wx_files_root,),
+        chrome_history_paths=(hist_path,),
+        enable_pixel_color_fallback=True,
+    )
+
+    with patch("memeverything.sync.ScreenpipeClient", return_value=_FakeScreenpipeClient(base_frames + extra_frames, images)):
+        with MemoryDB(cfg.db_path) as db:
+            st = run_sync(cfg, db, max_frames=100, sync_files=True, sync_chrome=True)
+            assert st.chrome_visits_synced == 2
+            assert st.chrome_downloads_synced == 1
+            assert st.readings_updated >= 4  # feishu_doc + chrome + wechat_article + wechat_miniprogram
+
+            # Verify homophone message content search ('锐哥' -> '睿哥', '才人' -> '裁人')
+            srch_homophone = db.search_memory(query="锐哥", kind="message")
+            assert len(srch_homophone["messages"]) >= 1
+            assert any("睿哥" in m["content"] for m in srch_homophone["messages"])
+
+            # Verify Chrome readings & WeChatAppEx readings separated cleanly by source
+            art_readings = db.list_readings(source="wechat_article")
+            assert len(art_readings) == 1
+            assert art_readings[0]["author_or_domain"] == "极客前沿"
+
+            mp_readings = db.list_readings(source="wechat_miniprogram")
+            assert len(mp_readings) == 1
+            assert "MU2451" in mp_readings[0]["content_excerpt"]
+
+    # Real MCP stdio E2E testing Phase 2 & Phase 3 tools (get_browser_stats, list_readings, save_memory, list_memories, search_memory)
+    env = {
+        **os.environ,
+        "MEMEVERYTHING_HOME": str(home),
+        "MEMEVERYTHING_WECHAT_FILE_DIR": str(wx_files_root),
+        "MEMEVERYTHING_CHROME_HISTORY": str(hist_path),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "memeverything.mcp_server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        def rpc(msg: dict) -> dict:
+            assert proc.stdin and proc.stdout
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline().strip()
+            assert line, f"MCP empty stdout; stderr={proc.stderr.read() if proc.stderr else ''}"
+            return json.loads(line)
+
+        rpc({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e-all", "version": "1.0"}},
+        })
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
+
+        # Verify all 13 MCP tools registered
+        tools = [t["name"] for t in rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]]
+        for expected in ("get_browser_stats", "save_memory", "list_memories", "delete_memory", "list_readings", "get_period_bundle"):
+            assert expected in tools
+
+        # Browser stats by category
+        bstats = json.loads(
+            rpc({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "get_browser_stats", "arguments": {"start_time": "2026-11-26", "group_by": "category", "auto_sync": False}},
+            })["result"]["content"][0]["text"]
+        )
+        cat_map = {i["key"]: i["share_percent"] for i in bstats["items"]}
+        assert cat_map["dev_tech"] > cat_map["social_community"]
+
+        # Chrome download provenance via find_files
+        dl_files = json.loads(
+            rpc({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "find_files", "arguments": {"source": "chrome", "query": "架构图", "auto_sync": False}},
+            })["result"]["content"][0]["text"]
+        )
+        assert len(dl_files) == 1
+        assert "github.com/yanyuLinxi/MemEverything" in dl_files[0]["source_url"]
+
+        # Save durable memory via MCP & recall via homophone
+        saved = json.loads(
+            rpc({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_memory",
+                    "arguments": {
+                        "title": "公宇航述职与离职动向",
+                        "content": "12月中旬述职，明年计划离职。",
+                        "tags": ["person:公宇航"],
+                        "evidence_refs": [{"source": "wechat", "chat_name": "公宇航 京东风控"}],
+                    },
+                },
+            })["result"]["content"][0]["text"]
+        )
+        assert Path(saved["file_path"]).is_file()
+
+        recalled = json.loads(
+            rpc({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "list_memories", "arguments": {"query": "龚宇航"}},
+            })["result"]["content"][0]["text"]
+        )
+        assert len(recalled) == 1
+        assert recalled[0]["title"] == "公宇航述职与离职动向"
     finally:
         proc.terminate()
         proc.wait(timeout=5)

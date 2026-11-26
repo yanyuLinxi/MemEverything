@@ -36,11 +36,12 @@ class ParsedReading:
 
 @dataclass
 class ParsedFrameResult:
-    source: str                 # 'wechat' | 'feishu'
+    source: str                 # 'wechat' | 'feishu' | 'chrome' | 'wechat_article' | 'wechat_miniprogram'
     chat_name: str | None = None
     chat_type: str = "unknown"
     activity_subject: str | None = None
     activity_category: str = "communication"
+    activity_url: str | None = None
     messages: list[ParsedMessage] = field(default_factory=list)
     sidebar_items: list[ParsedSidebarItem] = field(default_factory=list)
     reading: ParsedReading | None = None

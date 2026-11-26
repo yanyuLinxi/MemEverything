@@ -530,6 +530,74 @@ class MemoryDB:
         )
         return int(cur.lastrowid)
 
+    # ---- durable memories (Obelisk-style Memory Layer) ----
+    def upsert_memory(
+        self,
+        *,
+        title: str,
+        file_path: str,
+        summary: str,
+        tags: list[str] | None = None,
+        evidence_refs: list[dict[str, Any]] | None = None,
+    ) -> int:
+        ts = now_iso()
+        tags_json = json.dumps(tags or [], ensure_ascii=False)
+        refs_json = json.dumps(evidence_refs or [], ensure_ascii=False)
+        self.conn.execute(
+            """
+            INSERT INTO memories(title, file_path, summary, tags_json, evidence_refs_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_path) DO UPDATE SET
+                title = excluded.title,
+                summary = excluded.summary,
+                tags_json = excluded.tags_json,
+                evidence_refs_json = excluded.evidence_refs_json,
+                updated_at = excluded.updated_at
+            """,
+            (title, file_path, summary, tags_json, refs_json, ts, ts),
+        )
+        row = self.conn.execute("SELECT id FROM memories WHERE file_path = ?", (file_path,)).fetchone()
+        return int(row["id"]) if row else 0
+
+    def list_memories(
+        self,
+        *,
+        tag: str | None = None,
+        query: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM memories ORDER BY updated_at DESC LIMIT 200").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            tags = json.loads(r["tags_json"] or "[]")
+            if tag and not any(tag.lower() == str(t).lower() or tag.lower() in str(t).lower() for t in tags):
+                continue
+            if query:
+                blob = f"{r['title']} {r['summary']} {' '.join(str(t) for t in tags)}"
+                if query.lower() not in blob.lower() and person_matches(query, blob) <= 0.0:
+                    continue
+            d = dict(r)
+            d["tags"] = tags
+            d["evidence_refs"] = json.loads(r["evidence_refs_json"] or "[]")
+            out.append(d)
+            if len(out) >= limit:
+                break
+        return out
+
+    def delete_memory(self, memory_id: int) -> bool:
+        row = self.conn.execute("SELECT file_path FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        if not row:
+            return False
+        self.conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+        self.conn.commit()
+        try:
+            p = Path(row["file_path"])
+            if p.is_file():
+                p.unlink()
+        except OSError:
+            pass
+        return True
+
     def commit(self) -> None:
         self.conn.commit()
 
@@ -695,7 +763,7 @@ class MemoryDB:
         et = resolve_time_bound(end_time, is_end=True)
         like = f"%{query}%"
         norm_like = f"%{normalize_text(query)}%"
-        out: dict[str, Any] = {"query": query, "messages": [], "readings": [], "artifacts": []}
+        out: dict[str, Any] = {"query": query, "messages": [], "readings": [], "artifacts": [], "memories": []}
 
         if kind in ("all", "message"):
             w = ["(m.content LIKE ? OR m.normalized_content LIKE ? OR s.chat_name LIKE ?)"]
@@ -731,9 +799,42 @@ class MemoryDB:
                 ).fetchall()
                 out["messages"] = [dict(r) for r in rows]
 
+                # Homophone / pinyin fallback when exact substring returns 0 hits
+                if not out["messages"]:
+                    q_py = to_pinyin_key(query)
+                    if q_py and len(q_py) >= 4:
+                        fw = ["1=1"]
+                        fp: list[Any] = []
+                        if source:
+                            fw.append("m.source = ?")
+                            fp.append(source)
+                        if st:
+                            fw.append("m.observed_at >= ?")
+                            fp.append(st)
+                        if et:
+                            fw.append("m.observed_at <= ?")
+                            fp.append(et)
+                        cand_rows = self.conn.execute(
+                            f"""
+                            SELECT m.*, s.chat_name
+                            FROM messages m JOIN sessions s ON s.id = m.session_id
+                            WHERE {' AND '.join(fw)}
+                            ORDER BY m.observed_at DESC, m.id DESC
+                            LIMIT 400
+                            """,
+                            fp,
+                        ).fetchall()
+                        fuzzy_hits = []
+                        for r in cand_rows:
+                            if q_py in to_pinyin_key(f"{r['chat_name']} {r['content']}"):
+                                fuzzy_hits.append(dict(r))
+                                if len(fuzzy_hits) >= limit:
+                                    break
+                        out["messages"] = fuzzy_hits
+
         if kind in ("all", "reading"):
-            w = ["(title LIKE ? OR content_excerpt LIKE ? OR COALESCE(author_or_domain, '') LIKE ?)"]
-            p = [like, like, like]
+            w = ["(title LIKE ? OR content_excerpt LIKE ? OR COALESCE(author_or_domain, '') LIKE ? OR COALESCE(url, '') LIKE ?)"]
+            p = [like, like, like, like]
             if source:
                 w.append("source LIKE ?")
                 p.append(f"{source}%")
@@ -759,6 +860,9 @@ class MemoryDB:
                 include_unlinked=True,
                 limit=limit,
             )
+
+        if kind in ("all", "memory"):
+            out["memories"] = self.list_memories(query=query, limit=limit)
 
         return out
 
@@ -1099,6 +1203,70 @@ class MemoryDB:
             "items": items,
         }
 
+    def get_browser_stats(
+        self,
+        *,
+        start_time: str | None = "today",
+        end_time: str | None = None,
+        group_by: str = "domain",
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        """Detailed browser dwell time & share breakdown by domain, category, page, or hour."""
+        st = resolve_time_bound(start_time, is_end=False)
+        et = resolve_time_bound(end_time, is_end=True)
+
+        if group_by == "page":
+            w = ["source = 'chrome'"]
+            p: list[Any] = []
+            if st:
+                w.append("last_seen_at >= ?")
+                p.append(st)
+            if et:
+                w.append("first_seen_at <= ?")
+                p.append(et)
+            rows = self.conn.execute(
+                f"""
+                SELECT title, author_or_domain AS domain, url, dwell_seconds, first_seen_at, last_seen_at
+                FROM readings
+                WHERE {' AND '.join(w)}
+                ORDER BY dwell_seconds DESC, last_seen_at DESC
+                LIMIT ?
+                """,
+                [*p, limit],
+            ).fetchall()
+            total = sum(int(r["dwell_seconds"] or 0) for r in rows)
+            items = []
+            for r in rows:
+                secs = int(r["dwell_seconds"] or 0)
+                items.append(
+                    {
+                        "title": r["title"],
+                        "domain": r["domain"],
+                        "url": r["url"],
+                        "duration_seconds": secs,
+                        "share_percent": round((secs / total) * 100.0, 2) if total > 0 else 0.0,
+                        "first_seen_at": r["first_seen_at"],
+                        "last_seen_at": r["last_seen_at"],
+                    }
+                )
+            return {
+                "window": {"start_time": st, "end_time": et},
+                "group_by": "page",
+                "total_seconds": total,
+                "items": items,
+            }
+
+        mapped_group = "subject" if group_by == "domain" else group_by
+        base = self.get_time_stats(start_time=start_time, end_time=end_time, source="chrome", group_by=mapped_group)
+        base["group_by"] = group_by
+        base["items"] = base["items"][:limit]
+
+        # Also include top pages summary when grouping by domain or category
+        if group_by in ("domain", "category"):
+            pages = self.get_browser_stats(start_time=start_time, end_time=end_time, group_by="page", limit=10)
+            base["top_pages"] = pages["items"]
+        return base
+
     def overview(
         self,
         *,
@@ -1137,6 +1305,7 @@ class MemoryDB:
         local_files_count = self.conn.execute("SELECT COUNT(*) AS c FROM local_files").fetchone()["c"]
         linked_artifacts_count = self.conn.execute("SELECT COUNT(*) AS c FROM artifacts").fetchone()["c"]
         readings_count = len(self.list_readings(start_time=start_time, end_time=end_time, limit=100))
+        memories_count = self.conn.execute("SELECT COUNT(*) AS c FROM memories").fetchone()["c"]
         time_stats = self.get_time_stats(start_time=start_time, end_time=end_time, group_by="source")
 
         return {
@@ -1145,6 +1314,7 @@ class MemoryDB:
             "unreplied_chats_count": unreplied_count,
             "unopened_alerts_count": unopened_count,
             "readings_count": readings_count,
+            "memories_count": int(memories_count),
             "linked_artifacts_count": linked_artifacts_count,
             "indexed_local_files_count": int(local_files_count),
             "time_by_source": time_stats["items"],

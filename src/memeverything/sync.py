@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .config import MemConfig
-from .providers import FeishuProvider, WeChatProvider
-from .sources import ScreenpipeClient, WeChatFileIndexer, match_file_candidate
+from .providers import ChromeProvider, FeishuProvider, WeChatAppExProvider, WeChatProvider
+from .sources import ChromeHistoryReader, ScreenpipeClient, WeChatFileIndexer, match_file_candidate
 from .storage import MemoryDB
 
 
@@ -16,6 +16,8 @@ class SyncStats:
     artifacts_linked: int = 0
     readings_updated: int = 0
     local_files_indexed: int = 0
+    chrome_visits_synced: int = 0
+    chrome_downloads_synced: int = 0
     last_frame_id: int = 0
 
 
@@ -25,22 +27,34 @@ def run_sync(
     *,
     max_frames: int = 500,
     sync_files: bool = True,
+    sync_chrome: bool = True,
 ) -> SyncStats:
     stats = SyncStats()
 
-    # 1. Index local plaintext WeChat files (fast metadata scan)
+    # 1. Index local plaintext WeChat files (depth-1 metadata scan)
     if sync_files and config.wechat_file_roots:
         indexer = WeChatFileIndexer(config.wechat_file_roots)
         stats.local_files_indexed = indexer.sync_into(db)
         db.commit()
 
+    # 2. Read-only snapshot sync of Chrome History & Downloads
+    chrome_snapshot = None
+    if sync_chrome and config.chrome_history_paths:
+        chrome_reader = ChromeHistoryReader(config.chrome_history_paths, config.categories_path)
+        chrome_snapshot, v_cnt, dl_cnt = chrome_reader.sync_into(db)
+        stats.chrome_visits_synced = v_cnt
+        stats.chrome_downloads_synced = dl_cnt
+        db.commit()
+
     local_files = db.get_all_local_files(source="wechat_file")
 
-    # 2. Prepare Phase 1 providers
-    providers = [
-        WeChatProvider(enable_pixel_fallback=config.enable_pixel_color_fallback),
-        FeishuProvider(),
-    ]
+    # 3. Prepare all providers (WeChat + Feishu + Chrome + WeChatAppEx)
+    wechat_provider = WeChatProvider(enable_pixel_fallback=config.enable_pixel_color_fallback)
+    appex_provider = WeChatAppExProvider()
+    feishu_provider = FeishuProvider()
+    chrome_provider = ChromeProvider(categories_path=config.categories_path, snapshot=chrome_snapshot)
+
+    providers = [wechat_provider, appex_provider, feishu_provider, chrome_provider]
     provider_by_app = {}
     all_apps: list[str] = []
     for p in providers:
@@ -74,6 +88,10 @@ def run_sync(
                         frame,
                         image_fetcher=client.fetch_frame_image if config.enable_pixel_color_fallback else None,
                     )
+                    # Fallback: embedded WeChat Official Account / Mini-Program window under app_name='微信'
+                    if parsed is None and frame.app_name in wechat_provider.app_names and frame.window_name not in ("", "微信", "WeChat"):
+                        parsed = appex_provider.parse_frame(frame)
+
                     stats.frames_processed += 1
                     if parsed is None:
                         continue
@@ -86,6 +104,7 @@ def run_sync(
                             subject=parsed.activity_subject,
                             timestamp=frame.timestamp,
                             category=parsed.activity_category,
+                            url=parsed.activity_url,
                             frame_id=frame.id,
                         )
 
@@ -161,7 +180,7 @@ def run_sync(
                                     )
                                     stats.artifacts_linked += 1
 
-                    # Upsert reading (e.g. Feishu doc view)
+                    # Upsert reading (Chrome page, Feishu doc, WeChat article, Mini Program)
                     if parsed.reading:
                         db.upsert_reading(
                             source=parsed.reading.source,
@@ -181,7 +200,6 @@ def run_sync(
                 if len(frames) < batch_size:
                     break
     except Exception:
-        # Still persist local file index even if Screenpipe is temporarily unreachable
         db.commit()
         raise
 

@@ -10,6 +10,7 @@ except ImportError:  # mcp 1.x fallback
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore
 
 from .config import load_config
+from .memory_layer import save_markdown_memory
 from .storage import MemoryDB
 from .sync import run_sync
 
@@ -33,11 +34,11 @@ def _dumps(obj: Any) -> str:
 
 
 @mcp.tool()
-def sync_now(max_frames: int = 500, sync_files: bool = True) -> str:
-    """Manually trigger an incremental sync from Screenpipe and local WeChat files."""
+def sync_now(max_frames: int = 500, sync_files: bool = True, sync_chrome: bool = True) -> str:
+    """Manually trigger an incremental sync from Screenpipe, local WeChat files, and Chrome History/Downloads."""
     cfg = load_config()
     with MemoryDB(cfg.db_path) as db:
-        stats = run_sync(cfg, db, max_frames=max_frames, sync_files=sync_files)
+        stats = run_sync(cfg, db, max_frames=max_frames, sync_files=sync_files, sync_chrome=sync_chrome)
     return _dumps(asdict(stats))
 
 
@@ -208,7 +209,7 @@ def list_readings(
     limit: int = 30,
     auto_sync: bool = True,
 ) -> str:
-    """List captured document and article readings (Feishu docs in Phase 1; web/WeChat articles in later phases)."""
+    """List captured readings across Chrome web pages, Feishu docs, WeChat Official Account articles, and Mini Programs."""
     with _with_db(auto_sync=auto_sync) as db:
         return _dumps(
             db.list_readings(
@@ -219,6 +220,70 @@ def list_readings(
                 limit=limit,
             )
         )
+
+
+@mcp.tool()
+def get_browser_stats(
+    start_time: str = "today",
+    end_time: str | None = None,
+    group_by: str = "domain",
+    limit: int = 30,
+    auto_sync: bool = True,
+) -> str:
+    """Get Chrome browsing time & percentage share breakdown grouped by 'domain', 'category', 'page', or 'hour', plus top pages."""
+    with _with_db(auto_sync=auto_sync) as db:
+        return _dumps(
+            db.get_browser_stats(
+                start_time=start_time,
+                end_time=end_time,
+                group_by=group_by,
+                limit=limit,
+            )
+        )
+
+
+@mcp.tool()
+def save_memory(
+    title: str,
+    content: str,
+    summary: str = "",
+    tags: list[str] | None = None,
+    evidence_refs: list[dict[str, Any]] | None = None,
+) -> str:
+    """Save an Obelisk-style durable Markdown memory into ~/.memeverything/memories/ and register it with evidence references."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        return _dumps(
+            save_markdown_memory(
+                db=db,
+                memories_dir=cfg.memories_dir,
+                title=title,
+                content=content,
+                summary=summary,
+                tags=tags,
+                evidence_refs=evidence_refs,
+            )
+        )
+
+
+@mcp.tool()
+def list_memories(
+    tag: str | None = None,
+    query: str | None = None,
+    limit: int = 30,
+) -> str:
+    """List or fuzzy-search registered durable Markdown memories."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        return _dumps(db.list_memories(tag=tag, query=query, limit=limit))
+
+
+@mcp.tool()
+def delete_memory(memory_id: int) -> str:
+    """Delete a durable memory entry and its Markdown file by ID."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        return _dumps({"deleted": db.delete_memory(memory_id), "id": memory_id})
 
 
 def main() -> None:

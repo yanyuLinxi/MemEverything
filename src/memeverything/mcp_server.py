@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:  # mcp 1.x fallback
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore
+
+from .config import load_config
+from .storage import MemoryDB
+from .sync import run_sync
+
+mcp = _MCPServer("memeverything")
+
+
+def _with_db(auto_sync: bool = True):
+    cfg = load_config()
+    db = MemoryDB(cfg.db_path)
+    if auto_sync:
+        try:
+            run_sync(cfg, db, max_frames=200, sync_files=True)
+        except Exception:
+            # Degrade gracefully to existing SQLite data if Screenpipe is momentarily restarting
+            pass
+    return db
+
+
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def sync_now(max_frames: int = 500, sync_files: bool = True) -> str:
+    """Manually trigger an incremental sync from Screenpipe and local WeChat files."""
+    cfg = load_config()
+    with MemoryDB(cfg.db_path) as db:
+        stats = run_sync(cfg, db, max_frames=max_frames, sync_files=sync_files)
+    return _dumps(asdict(stats))
+
+
+@mcp.tool()
+def overview(
+    start_time: str = "today",
+    end_time: str | None = None,
+    sources: list[str] | None = None,
+    auto_sync: bool = True,
+) -> str:
+    """Get a cross-platform activity overview (active chats, messages, unreplied/unopened counts, files, dwell time)."""
+    with _with_db(auto_sync=auto_sync) as db:
+        return _dumps(db.overview(start_time=start_time, end_time=end_time, sources=sources))
+
+
+@mcp.tool()
+def list_chats(
+    source: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    query: str | None = None,
+    only_unreplied: bool = False,
+    only_unopened: bool = False,
+    limit: int = 30,
+    auto_sync: bool = True,
+) -> str:
+    """List structured WeChat/Feishu chat sessions. Supports filtering by source ('wechat'/'feishu'), person query, time range, unreplied chats, and unopened sidebar updates."""
+    with _with_db(auto_sync=auto_sync) as db:
+        return _dumps(
+            db.list_chats(
+                source=source,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                only_unreplied=only_unreplied,
+                only_unopened=only_unopened,
+                limit=limit,
+            )
+        )
+
+
+@mcp.tool()
+def get_chat_history(
+    person: str,
+    source: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    sender_role: str | None = None,
+    limit: int = 100,
+    auto_sync: bool = True,
+) -> str:
+    """Fetch deduplicated, speaker-attributed chat messages for a person or group within a time range, including linked local file paths."""
+    with _with_db(auto_sync=auto_sync) as db:
+        return _dumps(
+            db.get_chat_history(
+                person=person,
+                source=source,
+                start_time=start_time,
+                end_time=end_time,
+                sender_role=sender_role,
+                limit=limit,
+            )
+        )
+
+
+@mcp.tool()
+def search_memory(
+    query: str,
+    source: str | None = None,
+    person: str | None = None,
+    kind: str = "all",
+    start_time: str | None = None,
+    end_time: str | None = None,
+    limit: int = 30,
+    auto_sync: bool = True,
+) -> str:
+    """Search across structured messages, readings, and files using exact Chinese/English substring matching."""
+    with _with_db(auto_sync=auto_sync) as db:
+        return _dumps(
+            db.search_memory(
+                query=query,
+                source=source,
+                person=person,
+                kind=kind,
+                start_time=start_time,
+                end_time=end_time,
+                limit=limit,
+            )
+        )
+
+
+@mcp.tool()
+def find_files(
+    query: str | None = None,
+    source: str | None = None,
+    person: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    ext: str | None = None,
+    include_unlinked: bool = True,
+    limit: int = 30,
+    auto_sync: bool = True,
+) -> str:
+    """Locate real local file paths for files shared in WeChat/Feishu or stored in WeChat's plaintext msg/file directory."""
+    with _with_db(auto_sync=auto_sync) as db:
+        return _dumps(
+            db.find_files(
+                query=query,
+                source=source,
+                person=person,
+                start_time=start_time,
+                end_time=end_time,
+                ext=ext,
+                include_unlinked=include_unlinked,
+                limit=limit,
+            )
+        )
+
+
+@mcp.tool()
+def get_period_bundle(
+    start_time: str = "today",
+    end_time: str | None = None,
+    sources: list[str] | None = None,
+    since_message_id: int | None = None,
+    include_unopened_alerts: bool = True,
+    auto_sync: bool = True,
+) -> str:
+    """Return a structured bundle for downstream summary/task agents: grouped conversations, linked files, unreplied chats, unopened sidebar alerts, readings, and incremental next_message_id cursor."""
+    with _with_db(auto_sync=auto_sync) as db:
+        return _dumps(
+            db.get_period_bundle(
+                start_time=start_time,
+                end_time=end_time,
+                sources=sources,
+                since_message_id=since_message_id,
+                include_unopened_alerts=include_unopened_alerts,
+            )
+        )
+
+
+@mcp.tool()
+def get_time_stats(
+    start_time: str = "today",
+    end_time: str | None = None,
+    source: str | None = None,
+    group_by: str = "subject",
+    auto_sync: bool = True,
+) -> str:
+    """Get foreground dwell duration and percentage share grouped by 'app', 'source', 'subject', 'category', or 'hour'."""
+    with _with_db(auto_sync=auto_sync) as db:
+        return _dumps(
+            db.get_time_stats(
+                start_time=start_time,
+                end_time=end_time,
+                source=source,
+                group_by=group_by,
+            )
+        )
+
+
+@mcp.tool()
+def list_readings(
+    source: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    query: str | None = None,
+    limit: int = 30,
+    auto_sync: bool = True,
+) -> str:
+    """List captured document and article readings (Feishu docs in Phase 1; web/WeChat articles in later phases)."""
+    with _with_db(auto_sync=auto_sync) as db:
+        return _dumps(
+            db.list_readings(
+                source=source,
+                start_time=start_time,
+                end_time=end_time,
+                query=query,
+                limit=limit,
+            )
+        )
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

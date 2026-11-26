@@ -244,16 +244,18 @@ class WeChatProvider:
         ]
 
         if send_candidates:
-            # Prefer the leftmost valid Send button belonging to this WeChat window
+            # Prefer the leftmost valid Send button belonging to this WeChat window.
+            # Keep right margin tight (+0.012) so adjacent side-by-side windows (e.g. PDF page
+            # counters just 0.025 to the right of Send) are strictly excluded.
             send_el = min(send_candidates, key=lambda e: e.left or 1.0)
-            chat_right = (send_el.right or 0.0) + 0.025
+            chat_right = (send_el.right or 0.0) + 0.012
             win_h = max((send_el.bottom or 0.0) - top_y, 0.25)
             # Exclude bottom composer box (~16% of window height above send button)
             chat_bottom = (send_el.top or 1.0) - 0.16 * win_h
         elif top_menu_candidates:
             menu_el = min(top_menu_candidates, key=lambda e: e.left or 1.0)
-            chat_right = (menu_el.right or 0.0) + 0.015
-            in_win = [e for e in elems if (e.right or 0.0) <= chat_right + 0.02]
+            chat_right = (menu_el.right or 0.0) + 0.010
+            in_win = [e for e in elems if (e.right or 0.0) <= chat_right]
             win_bottom = max((e.bottom or 0.0) for e in in_win) if in_win else 0.9
             win_h = max(win_bottom - top_y, 0.25)
             chat_bottom = win_bottom - 0.18 * win_h
@@ -267,11 +269,11 @@ class WeChatProvider:
         header_bottom = max((e.bottom or top_y) for e in title_elems)
         chat_top = max(header_bottom + 0.004, top_y + 0.03 * win_h)
 
-        # 4. Separate chat pane vs sidebar
+        # 4. Separate chat pane vs sidebar (strict chat_right without extra horizontal slop)
         chat_elems = [
             e for e in elems
             if (e.left or 0.0) >= chat_left - 0.005
-            and (e.right or 0.0) <= chat_right + 0.02
+            and (e.right or 0.0) <= chat_right
             and chat_top <= (e.top or 0.0) <= chat_bottom
         ]
         sidebar_elems = [

@@ -151,3 +151,34 @@ def test_truncated_filename_fuzzy_matching():
     assert matched is not None
     assert matched["abs_path"].endswith("01-网谷1037商业计划书-v5.md")
     assert conf >= 0.85
+
+
+def test_wechat_tight_right_boundary_excludes_adjacent_pdf_counter():
+    """Regression test: adjacent PDF viewer page counter ('1/8' at x=0.701..0.720) right next to
+    WeChat Send button (x=0.662..0.675) must NEVER leak into chat messages."""
+    frame = FrameRecord(
+        id=478,
+        timestamp="2026-11-26T19:59:03+08:00",
+        app_name="微信",
+        window_name="微信",
+        browser_url=None,
+        focused=True,
+        elements=[
+            _el(1, "搜索", 0.138, 0.079, 0.015),
+            _el(2, "邹雅毅", 0.286, 0.079, 0.040),
+            # Adjacent PDF viewer right next to WeChat border (just 0.026 right of Send!)
+            _el(3, "1/8", 0.701, 0.119, 0.019),
+            _el(4, "WANGGU1033", 0.861, 0.200, 0.032),
+            _el(5, "藤元•安全一体机", 0.841, 0.215, 0.052),
+            # Real chat messages
+            _el(10, "太好笑了", 0.296, 0.161, 0.030),
+            _el(11, "这个舞", 0.296, 0.215, 0.024),
+            _el(12, "我已经能想象了", 0.598, 0.530, 0.049),
+            _el(20, "发送", 0.662, 0.856, 0.013),
+        ],
+    )
+    res = WeChatProvider(enable_pixel_fallback=False).parse_frame(frame)
+    assert res is not None
+    texts = [m.content for m in res.messages]
+    assert texts == ["太好笑了", "这个舞", "我已经能想象了"]
+    assert all("1/8" not in t and "藤元" not in t and "WANGGU" not in t for t in texts)
